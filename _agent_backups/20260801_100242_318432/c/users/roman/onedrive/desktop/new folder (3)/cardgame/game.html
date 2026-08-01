@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Heroes Card Battle</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <!-- Hero Selection Modal -->
+    <div id="hero-selection-modal" class="modal">
+        <div class="modal-content selection-content">
+            <h2>⚔️ Select Your Heroes ⚔️</h2>
+            <p>Choose 3 heroes to build your team (click to select)</p>
+            <div class="hero-selection-grid" id="hero-selection"></div>
+            <button id="confirm-heroes-btn" class="btn confirm disabled">Select 3 heroes first!</button>
+        </div>
+    </div>
+
+    <!-- Victory/Defeat Modal -->
+    <div id="game-over-modal" class="modal">
+        <div class="modal-content">
+            <h2 id="game-result-title">Game Over</h2>
+            <p id="game-result-message"></p>
+            <button id="play-again-btn" class="btn play-again">Play Again</button>
+        </div>
+    </div>
+
+    <!-- Game Container -->
+    <div class="game-container">
+        <!-- Left Side - Player Area -->
+        <section class="player-panel">
+            <header class="panel-header player-header">
+                <h3 id="player-name">🛡️ Your Team</h3>
+                <div class="stats-bar">
+                    <div class="health-stat">
+                        ❤️ <span id="player-health-text">240/245</span>
+                        <div class="health-bar"><div id="player-health"></div></div>
+                    </div>
+                    <div class="mana-stat">
+                        🔮 <span id="player-mana-text">21/30</span>
+                        <div class="mana-bar"><div id="player-mana"></div></div>
+                    </div>
+                </div>
+            </header>
+
+            <!-- Player Heroes -->
+            <div class="heroes-section">
+                <h4>⚔️ Active Heroes (click to select)</h4>
+                <div class="heroes-grid" id="player-heroes"></div>
+            </div>
+
+            <!-- Action Area -->
+            <div class="action-area">
+                <div class="instruction-text">👆 Select a hero, then click a card below</div>
+                <div class="hand-container">
+                    <div class="card-count">Cards Left: <span id="card-count">5</span>/10</div>
+                    <div class="hero-hand" id="player-hand"></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Middle - Battle Field -->
+        <section class="battle-panel">
+            <header class="panel-header battle-header">
+                <h2>⚔️ Battle Arena ⚔️</h2>
+                <div class="turn-indicator">
+                    <span id="current-turn">Waiting...</span>
+                    <div class="turn-bar">
+                        <div id="turn-progress"></div>
+                    </div>
+                </div>
+            </header>
+
+            <!-- Battlefield -->
+            <div class="battlefield">
+                <div class="battle-positions" id="battlefield"></div>
+                
+                <!-- Quick Info Panel -->
+                <div class="info-panel">
+                    <h4>Game Log</h4>
+                    <div class="game-log" id="game-log">
+                        <p>Welcome to Heroes Card Battle!</p>
+                        <p class="system-message">Select 3 heroes to begin your team...</p>
+                    </div>
+                </div>
+
+                <!-- Controls -->
+                <div class="controls-container">
+                    <button id="end-turn-btn" class="btn end-turn disabled">End Turn</button>
+                    <button id="restart-btn" class="btn restart">Restart</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- Right Side - Enemy Area -->
+        <section class="enemy-panel">
+            <header class="panel-header enemy-header">
+                <h3 id="enemy-name">🌑 Dark Forces</h3>
+                <div class="stats-bar">
+                    <div class="health-stat">
+                        ❤️ <span id="enemy-health-text">240/245</span>
+                        <div class="health-bar"><div id="enemy-health"></div></div>
+                    </div>
+                    <div class="mana-stat">
+                        🔮 <span id="enemy-mana-text">23/30</span>
+                        <div class="mana-bar"><div id="enemy-mana"></div></div>
+                    </div>
+                </div>
+            </header>
+
+            <!-- Enemy Heroes -->
+            <div class="heroes-section enemy-heroes">
+                <h4>敌 Enemy Team (cannot select)</h4>
+                <div class="heroes-grid" id="enemy-heroes"></div>
+            </div>
+
+            <!-- Enemy Info -->
+            <div class="enemy-info">
+                <p class="enemy-tip">Enemy will attack randomly after their turn</p>
+            </div>
+        </section>
+    </div>
+
+    <script src="script.js"></script>
+</body>
+</html>
