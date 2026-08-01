@@ -4,6 +4,15 @@ Ollama Agent Harness (Windows)
 Reads AGENT.md as system instructions, then runs an interactive chat loop.
 The agent has tools to create files, folders, read, list, edit, and more.
 
+FEATURES:
+    - Tool calling for models that support it (e.g. llama3.1, qwen2.5, etc.)
+    - Vision support: pick a [VISION] model, then use 'attach <image>' to send images
+    - Easy to extend: a new tool is just one @tool-decorated function
+
+ADDING A NEW TOOL:
+    Open agent.py, copy an existing @tool block, change the name, description and
+    parameters, then write the function body. The tool is picked up automatically.
+
 REQUIREMENTS:
     1. Python 3.8+ installed (https://www.python.org/downloads/)
     2. Ollama installed (https://ollama.com/download/windows)
@@ -15,8 +24,12 @@ HOW TO RUN:
     Open terminal in this folder and run: python agent.py
 """
 
+import base64
 import csv
-import io
+import difflib
+import hashlib
+import importlib
+import importlib.util
 import json
 import os
 import shutil
@@ -28,9 +41,20 @@ import urllib.error
 import urllib.request
 import zipfile
 import re
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from datetime import datetime
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 OLLAMA_MODELS_URL = "http://localhost:11434/api/tags"
+OLLAMA_EMBED_URL = "http://localhost:11434/api/embed"
+
+# File content cache: {(path, mtime): content}
+# Avoids re-reading the same file when the model calls read_file multiple times.
+_FILE_CACHE = {}
+_FILE_CACHE_MAX = 50  # max entries
+
+# Read history: tracks files already read this session to avoid re-reading
+_READ_HISTORY = {}  # {normalized_path: {"content": str, "read_count": int}}
 
 # --- Spinner ---
 
@@ -79,454 +103,1899 @@ def fmt_elapsed(seconds):
         return f"{mins}m {secs}s"
     return f"{secs}s"
 
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "create_file",
-            "description": "Create a new file or overwrite an existing file with content.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path, e.g. C:/Users/test/file.txt"},
-                    "content": {"type": "string", "description": "File content to write"}
-                },
-                "required": ["path", "content"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_file",
-            "description": "Read any file: text, code, .docx, .xlsx, .csv, .pdf, .md, etc.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path to read"}
-                },
-                "required": ["path"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "edit_file",
-            "description": "Find and replace text in a file. Replaces all occurrences.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path"},
-                    "old_text": {"type": "string", "description": "Text to find"},
-                    "new_text": {"type": "string", "description": "Replacement text"}
-                },
-                "required": ["path", "old_text", "new_text"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_directory",
-            "description": "List files and folders in a directory.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Directory path, e.g. C:/Users/test or . for current folder"}
-                },
-                "required": ["path"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "create_directory",
-            "description": "Create a new directory (folder). Creates parent folders too if needed.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Directory path to create"}
-                },
-                "required": ["path"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_file",
-            "description": "Delete a file.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path to delete"}
-                },
-                "required": ["path"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_directory",
-            "description": "Delete a directory and all its contents.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Directory path to delete"}
-                },
-                "required": ["path"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "move_file",
-            "description": "Move or rename a file or directory.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string", "description": "Current path"},
-                    "destination": {"type": "string", "description": "New path"}
-                },
-                "required": ["source", "destination"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "copy_file",
-            "description": "Copy a file to a new location.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "source": {"type": "string", "description": "File to copy"},
-                    "destination": {"type": "string", "description": "Where to copy it"}
-                },
-                "required": ["source", "destination"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "file_exists",
-            "description": "Check if a file or directory exists.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Path to check"}
-                },
-                "required": ["path"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_command",
-            "description": "Run a Windows shell command. Use for anything the file tools can't do.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Command to run, e.g. dir, echo hello, tasklist"}
-                },
-                "required": ["command"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "empty_recycle_bin",
-            "description": "Empty the Windows Recycle Bin. Permanently deletes all files in it.",
-            "parameters": {
-                "type": "object",
-                "properties": {}
-            }
-        }
-    }
-]
+
+# --- Console colors (ANSI) ---
+
+ANSI_RESET = "\033[0m"
+ANSI_RED = "\033[31m"
+ANSI_GREEN = "\033[32m"
+ANSI_YELLOW = "\033[33m"
+ANSI_CYAN = "\033[36m"
+ANSI_BOLD = "\033[1m"
+
+_ANSI_ENABLED = None
+_COLOR_FORCE = None  # set by --color / --no-color CLI flags
 
 
-# --- Tool execution ---
-
-def _read_docx(path):
-    """Extract text from .docx (zip containing XML)."""
-    text_parts = []
-    with zipfile.ZipFile(path, "r") as z:
-        with z.open("word/document.xml") as f:
-            xml = f.read().decode("utf-8")
-            # Strip XML tags, keep text
-            text = re.sub(r"<[^>]+>", " ", xml)
-            text = re.sub(r"\s+", " ", text).strip()
-            text_parts.append(text)
-    return "\n".join(text_parts) if text_parts else "(empty document)"
-
-
-def _read_xlsx(path):
-    """Extract text from .xlsx (zip containing shared strings + sheets)."""
-    strings = []
-    with zipfile.ZipFile(path, "r") as z:
-        # Shared strings
-        if "xl/sharedStrings.xml" in z.namelist():
-            with z.open("xl/sharedStrings.xml") as f:
-                xml = f.read().decode("utf-8")
-                strings = re.findall(r"<t[^>]*>(.*?)</t>", xml)
-
-        # Find first sheet
-        sheets = [n for n in z.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
-        if not sheets:
-            return "(no sheets found)"
-
-        with z.open(sheets[0]) as f:
-            xml = f.read().decode("utf-8")
-
-    # Extract cell values â€” iterate over rows, then cells within each row
-    rows = []
-    for row_match in re.finditer(r'<row[^>]*>(.*?)</row>', xml, re.DOTALL):
-        row_xml = row_match.group(1)
-        current_row = []
-        for cell_match in re.finditer(r'<c[^>]*>(.*?)</c>', row_xml, re.DOTALL):
-            cell_xml = cell_match.group(1)
-            # Check if it's a shared string reference
-            t_match = re.search(r't="s"', cell_xml)
-            v_match = re.search(r'<v>(.*?)</v>', cell_xml)
-            if v_match:
-                val = v_match.group(1)
-                if t_match and val.isdigit():
-                    idx = int(val)
-                    current_row.append(strings[idx] if idx < len(strings) else val)
-                else:
-                    current_row.append(val)
-            else:
-                current_row.append("")
-        rows.append(current_row)
-
-    # Format as text table
-    if not rows:
-        return "(empty spreadsheet)"
-    lines = []
-    for row in rows:
-        lines.append(" | ".join(str(c) for c in row))
-    return "\n".join(lines)
+def _enable_windows_vt():
+    """Enable ANSI (VT) escape processing on the Windows console via ctypes.
+    Returns True only when stdout is a real console that now supports ANSI."""
+    if os.name != "nt":
+        return True  # POSIX terminals support ANSI out of the box
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetStdHandle.restype = ctypes.c_ssize_t
+        kernel32.GetConsoleMode.argtypes = (ctypes.c_ssize_t, ctypes.POINTER(ctypes.c_uint32))
+        kernel32.SetConsoleMode.argtypes = (ctypes.c_ssize_t, ctypes.c_uint32)
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        INVALID_HANDLE_VALUE = -1
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        if handle == INVALID_HANDLE_VALUE or handle == 0:
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        if not kernel32.SetConsoleMode(handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING):
+            return False
+        return True
+    except Exception:
+        return False
 
 
-def _read_pdf(path):
-    """Extract text from basic PDF files (no dependencies)."""
-    with open(path, "rb") as f:
-        data = f.read()
-
-    # Try to find text streams in PDF
-    # Simple approach: find text between BT and ET markers
-    texts = []
-    # Also try to extract unicode text
-    for match in re.finditer(rb'\(([^\)]+)\)', data):
-        chunk = match.group(1)
-        try:
-            decoded = chunk.decode("latin-1")
-            if any(c.isalpha() for c in decoded):
-                texts.append(decoded)
-        except Exception:
-            pass
-
-    if texts:
-        return " ".join(texts)[:5000]
-
-    return f"(PDF detected, {len(data)} bytes - binary content, text extraction limited)"
-
-
-def _read_csv_file(path):
-    """Read CSV as formatted text."""
-    rows = []
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        reader = csv.reader(f)
-        for row in reader:
-            rows.append(" | ".join(row))
-    return "\n".join(rows) if rows else "(empty CSV)"
+def _colors_enabled():
+    """Whether ANSI color codes are safe to print. Priority: --color / --no-color
+    flags, then FORCE_COLOR / NO_COLOR env vars, then auto-detection (a real
+    console with VT processing enabled)."""
+    global _ANSI_ENABLED
+    if _ANSI_ENABLED is not None:
+        return _ANSI_ENABLED
+    enabled = False
+    try:
+        if _COLOR_FORCE is True:
+            enabled = True
+        elif _COLOR_FORCE is False:
+            enabled = False
+        elif os.environ.get("NO_COLOR"):
+            enabled = False
+        elif os.environ.get("FORCE_COLOR"):
+            enabled = True
+        else:
+            enabled = _enable_windows_vt()
+    except Exception:
+        enabled = False
+    _ANSI_ENABLED = enabled
+    return enabled
 
 
-def _read_binary_info(path):
-    """Report info about binary files."""
-    size = os.path.getsize(path)
-    ext = os.path.splitext(path)[1].lower()
-    with open(path, "rb") as f:
-        header = f.read(16)
-    magic = header.hex()
-    return f"Binary file: {ext}\nSize: {size:,} bytes\nHeader bytes: {magic}\n(Cannot extract text from this format)"
+def _colorize_diff(text):
+    """Wrap diff lines in ANSI colors for the console: added lines green,
+    removed lines red, hunk headers cyan, file headers bold cyan. Returns the
+    text unchanged when colors are disabled. Only for what is printed on
+    screen — never used on the model-bound string."""
+    if not _colors_enabled():
+        return text
+    out = []
+    for line in text.split("\n"):
+        # difflib emits file headers as '--- path' / '+++ path' (with a space);
+        # matching the space keeps removed/added lines whose content starts
+        # with '-' or '+' (e.g. a removed markdown '---' rule) correctly colored
+        if line.startswith("+++ ") or line.startswith("--- "):
+            out.append(f"{ANSI_BOLD}{ANSI_CYAN}{line}{ANSI_RESET}")
+        elif line.startswith("@@"):
+            out.append(f"{ANSI_CYAN}{line}{ANSI_RESET}")
+        elif line.startswith("+"):
+            out.append(f"{ANSI_GREEN}{line}{ANSI_RESET}")
+        elif line.startswith("-"):
+            out.append(f"{ANSI_RED}{line}{ANSI_RESET}")
+        else:
+            out.append(line)
+    return "\n".join(out)
 
 
-def read_any_file(path):
-    """Read any supported file type."""
-    ext = os.path.splitext(path)[1].lower()
-
-    if ext == ".docx":
-        return _read_docx(path)
-    elif ext == ".xlsx" or ext == ".xlsm":
-        return _read_xlsx(path)
-    elif ext == ".pdf":
-        return _read_pdf(path)
-    elif ext == ".csv" or ext == ".tsv":
-        return _read_csv_file(path)
-    elif ext in (".txt", ".md", ".py", ".js", ".json", ".xml", ".html", ".css",
-                 ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".sh", ".bat",
-                 ".ps1", ".log", ".sql", ".r", ".java", ".c", ".cpp", ".h", ".hpp",
-                 ".cs", ".rb", ".php", ".go", ".rs", ".ts", ".tsx", ".jsx", ".vue",
-                 ".svelte", ".env", ".gitignore", ".dockerfile", ".svg"):
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-        return content if content else "(empty file)"
+def show_tool_result(tool_name, result, elapsed):
+    """Print a tool result to the console. diff_preview prints its FULL diff
+    immediately (it is meant for the user to read before the model replies);
+    every other tool gets the usual truncated preview line. Returns a truncated
+    result string to send to the model (keeping message history manageable)."""
+    if not isinstance(result, str):
+        result = json.dumps(result, ensure_ascii=False, indent=2) if isinstance(result, (dict, list)) else str(result)
+    # Full result for display
+    display_result = result
+    if tool_name == "diff_preview" and not result.startswith("Error"):
+        print(f"\n  >>> DIFF PREVIEW <<<\n{_colorize_diff(result)}\n  <<< END DIFF  [{fmt_elapsed(elapsed)}]\n")
+        return result
+    if len(result) > 50000:
+        display_result = result[:50000] + "\n...(truncated at 50k chars)"
+    preview = display_result[:500] + ("..." if len(display_result) > 500 else "")
+    is_error = display_result.startswith("Error")
+    is_empty = display_result.strip() in ("(empty file)", "(no output)", "(clipboard is empty or unavailable)")
+    is_copied = "Copied:" in display_result or "Appended:" in display_result or "Inserted" in display_result
+    is_created = "Created:" in display_result or "Overwrote:" in display_result
+    is_replaced = "Replaced" in display_result and "occurrence" in display_result
+    if _colors_enabled():
+        if is_error:
+            icon = f"{ANSI_RED}✗{ANSI_RESET}"
+        elif is_empty:
+            icon = f"{ANSI_YELLOW}○{ANSI_RESET}"
+        elif is_copied or is_created or is_replaced:
+            icon = f"{ANSI_GREEN}✓{ANSI_RESET}"
+        else:
+            icon = f"{ANSI_CYAN}●{ANSI_RESET}"
+        print(f"  {icon} {preview}{ANSI_RESET}  [{fmt_elapsed(elapsed)}] ({len(result):,} chars)")
     else:
-        return _read_binary_info(path)
+        if is_error:
+            icon = "X"
+        elif is_empty:
+            icon = "o"
+        elif is_copied or is_created or is_replaced:
+            icon = "OK"
+        else:
+            icon = ">"
+        print(f"  {icon} {preview}  [{fmt_elapsed(elapsed)}] ({len(result):,} chars)")
+    # Truncate for message history — keep enough for the model to work with
+    MAX_MSG_CHARS = 8000
+    if len(result) > MAX_MSG_CHARS:
+        return result[:MAX_MSG_CHARS] + f"\n...(truncated at {MAX_MSG_CHARS:,} chars, full result was {len(result):,} chars)"
+    return result
+
+
+# --- Edit safety (backups, plan guard, auto-rollback) ---
+#
+# Every file modification is backed up to BACKUP_DIR before it happens, so a
+# chaotic edit can never destroy a file "for good". The plan guard blocks any
+# change to a file the model did not declare in plan_edit. After a write, .py
+# and .json files are syntax-checked; broken writes are rolled back to the last
+# good backup automatically. Deletes ask the user to confirm first.
+
+BACKUP_DIR = os.path.join(os.getcwd(), "_agent_backups")
+MAX_BACKUPS_PER_FILE = 20  # keep the newest N versions of each file
+
+# Strict plan guard: absolute paths the model declared it will modify this task
+_PLANNED_FILES = set()
+
+
+def _norm(path):
+    """Absolute, normalized path used for plan-guard comparisons.
+    normcase makes matching case-insensitive on Windows (drive letters)."""
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def _backup_relpath(path):
+    """Relative store path for a file: drive letter becomes a folder.
+    normcase keeps lookups consistent regardless of path case on Windows."""
+    abspath = os.path.normcase(os.path.abspath(path))
+    drive, tail = os.path.splitdrive(abspath)
+    drive = drive.rstrip(":\\") or "ROOT"
+    return os.path.join(drive, tail.lstrip("\\/"))
+
+
+def _backup_stamp():
+    return datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+
+def _prune_backups(rel):
+    """Keep only the newest MAX_BACKUPS_PER_FILE versions of one file's backups."""
+    try:
+        versions = []
+        for stamp in os.listdir(BACKUP_DIR):
+            candidate = os.path.join(BACKUP_DIR, stamp, rel)
+            if os.path.exists(candidate):
+                versions.append((stamp, candidate))
+        versions.sort(reverse=True)  # newest stamp first
+        for old_stamp, old_path in versions[MAX_BACKUPS_PER_FILE:]:
+            if os.path.isdir(old_path):
+                shutil.rmtree(old_path, ignore_errors=True)
+            else:
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
+            parent = os.path.dirname(old_path)
+            try:
+                if not os.listdir(parent):
+                    os.rmdir(parent)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def backup_file(path):
+    """Copy a file into the backup store before it changes.
+    Returns the backup path, or None on failure."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        stamp = _backup_stamp()
+        rel = _backup_relpath(path)
+        dest = os.path.join(BACKUP_DIR, stamp, rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copy2(path, dest)
+        _prune_backups(rel)
+        return dest
+    except Exception:
+        return None
+
+
+def backup_dir(path):
+    """Copy a directory tree into the backup store. Returns the backup path, or None."""
+    if not os.path.isdir(path):
+        return None
+    try:
+        stamp = _backup_stamp()
+        rel = _backup_relpath(path)
+        dest = os.path.join(BACKUP_DIR, stamp, rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copytree(path, dest)
+        _prune_backups(rel)
+        return dest
+    except Exception:
+        return None
+
+
+def list_backups(path):
+    """Return a list of (stamp, backup_path) for a file/folder, newest first."""
+    rel = _backup_relpath(path)
+    versions = []
+    if os.path.isdir(BACKUP_DIR):
+        for stamp in sorted(os.listdir(BACKUP_DIR), reverse=True):
+            candidate = os.path.join(BACKUP_DIR, stamp, rel)
+            if os.path.exists(candidate):
+                versions.append((stamp, candidate))
+    return versions
+
+
+def restore_backup(path, index=0):
+    """Restore a file/folder from its backup store (index 0 = newest).
+    Returns (ok, message)."""
+    versions = list_backups(path)
+    if not versions:
+        return False, f"No backups found for {path}"
+    if index < 0 or index >= len(versions):
+        return False, f"Invalid backup index {index} (available 0-{len(versions) - 1})"
+    stamp, src = versions[index]
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    if os.path.isdir(src):
+        if os.path.exists(path):
+            if os.path.isdir(path):
+                backup_dir(path)
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                backup_file(path)
+                os.remove(path)
+        shutil.copytree(src, path)
+    else:
+        if os.path.exists(path):
+            backup_file(path)
+        shutil.copy2(src, path)
+    return True, f"Restored {path} from backup {stamp}"
+
+
+def validate_written_file(path, content):
+    """Quick syntax check after a write. Returns (ok, message)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".py":
+        try:
+            compile(content, path, "exec")
+            return True, ""
+        except SyntaxError as e:
+            return False, f"Python syntax error (line {e.lineno}): {e.msg}"
+    if ext == ".json":
+        try:
+            json.loads(content)
+            return True, ""
+        except ValueError as e:
+            return False, f"invalid JSON: {e}"
+    return True, ""
+
+
+MAX_DIFF_LINES = 120   # cap diff preview output so huge files don't flood the chat
+MAX_DIFF_CHARS = 8000  # defensive character cap for pathological single-line files
+
+
+def _unified_diff(path, old_text, new_text):
+    """Return a unified diff between the current file text and a proposed text.
+    Read-only — never writes anything. The 'path' is only used for labels.
+    Returns a capped diff string, or '(no differences)' if they match.
+    Capped by both line count and total characters so a huge or single-line
+    file can't flood the console or the model's context."""
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    diff = list(difflib.unified_diff(
+        old_lines,
+        new_lines,
+        fromfile=path,
+        tofile=path + "  (proposed)",
+        lineterm=""
+    ))
+    if not diff:
+        return "(no differences)"
+    if len(diff) > MAX_DIFF_LINES:
+        diff = diff[:MAX_DIFF_LINES]
+        diff.append(f"... (diff truncated at {MAX_DIFF_LINES} lines)")
+    out = "\n".join(diff)
+    if len(out) > MAX_DIFF_CHARS:
+        out = out[:MAX_DIFF_CHARS]
+        out += f"\n... (diff truncated at {MAX_DIFF_CHARS} characters)"
+    return out
+
+
+def guard_plan(path):
+    """Return an error message if the path was not declared in plan_edit, else None."""
+    if _norm(path) not in _PLANNED_FILES:
+        return (f"Error: edit blocked by plan guard — '{path}' was not declared in plan_edit. "
+                "Call plan_edit first with the list of files you will modify (and what you'll "
+                "change), then retry.")
+    return None
+
+
+def confirm_destructive(what):
+    """Ask the user to confirm a destructive action. Returns True if confirmed."""
+    try:
+        answer = input(f"  Model wants to {what}. Allow? [y/N]: ").strip().lower()
+        return answer in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+# --- Tool registry ---
+#
+# How to add a new tool:
+#   1. Add a function decorated with @tool(...) below.
+#   2. Give it a name, a short description, the parameter schema (JSON Schema
+#      properties) and the list of required parameters.
+#   3. The function receives the tool arguments as a dict and must return a
+#      string, which is sent back to the model as the tool result.
+#
+# That's it — no other code needs to change.
+
+TOOL_REGISTRY = {}
 
 
 def exec_tool(name, args):
+    """Look up a tool by name in the registry and execute it with the given args."""
+    entry = TOOL_REGISTRY.get(name)
+    if not entry:
+        return f"Error: unknown tool '{name}'"
     try:
-        if name == "create_file":
-            path = os.path.normpath(args["path"])
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(args["content"])
-            return f"Created: {path}"
+        result = entry["fn"](args)
+        if not isinstance(result, str):
+            result = json.dumps(result, ensure_ascii=False, indent=2) if isinstance(result, (dict, list)) else str(result)
+        return result
+    except Exception as e:
+        return f"Error executing {name}: {e}"
 
-        elif name == "read_file":
-            path = os.path.normpath(args["path"])
-            if not os.path.exists(path):
-                return f"Error: file not found: {path}"
-            return read_any_file(path)
 
-        elif name == "edit_file":
-            path = os.path.normpath(args["path"])
-            old_text = args["old_text"]
-            new_text = args["new_text"]
-            if not old_text:
-                return f"Error: 'old_text' cannot be empty"
+def load_plugins():
+    """Load all .py files from the tools/ directory that contain @tool decorators."""
+    tools_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
+    if not os.path.isdir(tools_dir):
+        return
+    tool_ns = {"tool": tool, "os": os}
+    count = 0
+    for fname in os.listdir(tools_dir):
+        if not fname.endswith(".py") or fname.startswith("_"):
+            continue
+        fpath = os.path.join(tools_dir, fname)
+        try:
+            spec = __import__("importlib").util.spec_from_file_location(fname[:-3], fpath)
+            mod = __import__("importlib").util.module_from_spec(spec)
+            mod.__dict__.update(tool_ns)
+            spec.loader.exec_module(mod)
+            count += 1
+        except Exception as e:
+            print(f"[plugin] error loading {fname}: {e}")
+    if count:
+        print(f"[plugin] loaded {count} plugin file(s) from tools/")
+
+
+def tool(name, description, params, required=None):
+    def decorator(fn):
+        TOOL_REGISTRY[name] = {
+            "fn": fn,
+            "description": description,
+            "params": params,
+            "required": required or []
+        }
+        return fn
+    return decorator
+
+
+def build_tool_schemas():
+    """Generate the JSON schemas sent to Ollama from the tool registry."""
+    tools = []
+    for name, t in TOOL_REGISTRY.items():
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": t["description"],
+                "parameters": {
+                    "type": "object",
+                    "properties": t["params"],
+                    "required": t["required"]
+                }
+            }
+        })
+    return tools
+
+
+def read_any_file(path):
+    """Read any file type: plain text, CSV, JSON, XML, code, .docx, .xlsx, .pdf, etc.
+    Returns the file contents as a string."""
+    path = os.path.normpath(path)
+    if not os.path.exists(path):
+        return f"Error: file not found: {path}"
+
+    ext = os.path.splitext(path)[1].lower()
+
+    # JSON
+    if ext == ".json":
+        try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-            if old_text not in content:
-                return f"Error: text not found in {path}"
-            count = content.count(old_text)
-            new_content = content.replace(old_text, new_text)
-            with open(path, "w", encoding="utf-8", errors="replace") as f:
-                f.write(new_content)
-            return f"Replaced {count} occurrence(s) in {path}"
+                data = json.load(f)
+            return json.dumps(data, indent=2, ensure_ascii=False)
+        except Exception as e:
+            return f"Error reading JSON: {e}"
 
-        elif name == "list_directory":
-            path = os.path.normpath(args["path"])
-            if not os.path.isdir(path):
-                return f"Error: path is not a directory: {path}"
-            entries = os.listdir(path)
+    # CSV / TSV
+    if ext in (".csv", ".tsv"):
+        try:
+            delimiter = "\t" if ext == ".tsv" else ","
+            with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+                reader = csv.reader(f, delimiter=delimiter)
+                rows = list(reader)
+            if not rows:
+                return "(empty file)"
             lines = []
-            for e in sorted(entries):
-                full = os.path.join(path, e)
-                kind = "dir" if os.path.isdir(full) else "file"
-                size = os.path.getsize(full) if os.path.isfile(full) else 0
-                if size >= 1e6:
-                    size_str = f"  {size / 1e6:.1f} MB"
-                elif size >= 1e3:
-                    size_str = f"  {size / 1e3:.0f} KB"
-                else:
-                    size_str = ""
-                lines.append(f"  {'[DIR] ' if kind == 'dir' else '      '}{e}{size_str}")
-            if not lines:
-                return f"{path} is empty"
+            for i, row in enumerate(rows):
+                lines.append(" | ".join(row))
+                if i >= 200:
+                    lines.append(f"... ({len(rows) - 200} more rows)")
+                    break
             return "\n".join(lines)
+        except Exception as e:
+            return f"Error reading CSV: {e}"
 
-        elif name == "create_directory":
-            path = os.path.normpath(args["path"])
-            os.makedirs(path, exist_ok=True)
-            return f"Created directory: {path}"
-
-        elif name == "delete_file":
-            path = os.path.normpath(args["path"])
-            if not os.path.isfile(path):
-                return f"Error: not a file or not found: {path}"
-            os.remove(path)
-            return f"Deleted: {path}"
-
-        elif name == "delete_directory":
-            path = os.path.normpath(args["path"])
-            if not os.path.isdir(path):
-                return f"Error: not a directory or not found: {path}"
-            shutil.rmtree(path)
-            return f"Deleted directory: {path}"
-
-        elif name == "move_file":
-            src = os.path.normpath(args["source"])
-            dst = os.path.normpath(args["destination"])
-            parent = os.path.dirname(dst)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            shutil.move(src, dst)
-            return f"Moved: {src} -> {dst}"
-
-        elif name == "copy_file":
-            src = os.path.normpath(args["source"])
-            dst = os.path.normpath(args["destination"])
-            if os.path.isdir(src):
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
-                parent = os.path.dirname(dst)
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
-                shutil.copy2(src, dst)
-            return f"Copied: {src} -> {dst}"
-
-        elif name == "file_exists":
-            path = os.path.normpath(args["path"])
-            exists = os.path.exists(path)
-            kind = "directory" if os.path.isdir(path) else "file" if os.path.isfile(path) else "not found"
-            return f"{path}: exists={exists}, type={kind}"
-
-        elif name == "run_command":
-            result = subprocess.run(
-                args["command"],
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
-            output = result.stdout
-            if result.stderr:
-                output += f"\n[stderr] {result.stderr}"
-            return output.strip() if output else "(no output)"
-
-        elif name == "empty_recycle_bin":
-            result = subprocess.run(
-                ["powershell", "-Command", "Clear-RecycleBin -Force"],
+    # PDF
+    if ext == ".pdf":
+        try:
+            import subprocess as _sp
+            result = _sp.run(
+                ["python", "-c", f"import fitz; doc=fitz.open(r'{path}'); print('\\n'.join(page.get_text() for page in doc))"],
                 capture_output=True, text=True, timeout=30
             )
-            if result.returncode == 0:
-                return "Recycle Bin emptied."
-            # Fallback: try the system Recycle Bin directory
-            fallback = subprocess.run(
-                ["cmd", "/c", "rd /s /q", "C:\$Recycle.Bin"],
-                capture_output=True, text=True, timeout=30
-            )
-            if fallback.returncode == 0:
-                return "Recycle Bin emptied (via fallback)."
-            return f"Error emptying Recycle Bin: {result.stderr.strip() or 'command failed (may need admin)'}"
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout
+            # Try pdftotext
+            result = _sp.run(["pdftotext", path, "-"], capture_output=True, text=True, timeout=30)
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout
+            return "(could not extract PDF text — install PyMuPDF or pdftotext)"
+        except Exception as e:
+            return f"Error reading PDF: {e}"
 
+    # DOCX
+    if ext == ".docx":
+        try:
+            import zipfile as _zf
+            with _zf.ZipFile(path) as z:
+                xml_content = z.read("word/document.xml").decode("utf-8")
+            import re as _re
+            text = _re.sub(r"<[^>]+>", "", xml_content)
+            text = _re.sub(r"\s+", " ", text).strip()
+            return text if text else "(empty document)"
+        except Exception as e:
+            return f"Error reading DOCX: {e}"
+
+    # XLSX
+    if ext == ".xlsx":
+        try:
+            import zipfile as _zf
+            with _zf.ZipFile(path) as z:
+                shared = z.read("xl/sharedStrings.xml").decode("utf-8")
+            import re as _re
+            strings = _re.findall(r"<t[^>]*>(.*?)</t>", shared)
+            return "\n".join(strings) if strings else "(empty spreadsheet)"
+        except Exception as e:
+            return f"Error reading XLSX: {e}"
+
+    # Image files — return metadata
+    if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tiff", ".ico"):
+        try:
+            size = os.path.getsize(path)
+            return f"[Image file: {os.path.basename(path)}, {size:,} bytes, use 'ocr_image' to extract text]"
+        except Exception as e:
+            return f"Error: {e}"
+
+    # Binary check
+    try:
+        with open(path, "rb") as f:
+            chunk = f.read(8192)
+        if b"\x00" in chunk:
+            return f"[Binary file: {os.path.basename(path)}, {os.path.getsize(path):,} bytes]"
+    except Exception as e:
+        return f"Error: {e}"
+
+    # Plain text (default)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        if not content:
+            return "(empty file)"
+        return content
+    except Exception as e:
+        return f"Error reading file: {e}"
+
+
+@tool(
+    name="plan_edit",
+    description="MANDATORY before editing: declare which files you will modify and what you will change. After this, use edit_file with exact old_text+new_text. For multi-part edits (like removing 3 sections), make 3 separate edit_file calls.",
+    params={
+        "files": {"type": "array", "items": {"type": "string"}, "description": "List of file paths you intend to modify"},
+        "summary": {"type": "string", "description": "What you will change"}
+    },
+    required=["files"]
+)
+def tool_plan_edit(args):
+    files = args.get("files") or []
+    if isinstance(files, str):
+        files = [files]
+    # Handle model passing [{"path": "...", "summary": "..."}] format
+    if files and isinstance(files[0], dict):
+        files = [f.get("path", "") for f in files if f.get("path")]
+    if not files:
+        return "Error: provide at least one path in 'files'"
+    for f in files:
+        _PLANNED_FILES.add(_norm(f))
+    summary = (args.get("summary") or "").strip()
+    note = f" ({summary})" if summary else ""
+    return f"Plan recorded for {len(files)} file(s): {', '.join(files)}{note}. You may now modify these paths."
+
+
+@tool(
+    name="restore_file",
+    description="Restore a file or folder from the automatic backup store (every edit is backed up). Call with just 'path' to list available backups (newest first), or with 'path' and 'index' to restore a specific one (0 = newest). Use when a previous edit damaged or deleted a file.",
+    params={
+        "path": {"type": "string", "description": "Path of the file/folder to restore"},
+        "index": {"type": "integer", "description": "Which backup version to restore: 0 = newest (default). Omit to list backups."}
+    },
+    required=["path"]
+)
+def tool_restore_file(args):
+    path = os.path.normpath(args["path"])
+    if args.get("index") is None:
+        versions = list_backups(path)
+        if not versions:
+            return f"No backups found for {path}"
+        lines = [f"Available backups for {path} (newest first):"]
+        for i, (stamp, _src) in enumerate(versions):
+            lines.append(f"  {i}. {stamp}")
+        lines.append("Call restore_file again with the 'index' of the version to restore.")
+        return "\n".join(lines)
+    try:
+        index = int(args["index"])
+    except (TypeError, ValueError):
+        return "Error: 'index' must be an integer"
+    ok, msg = restore_backup(path, index)
+    return msg
+
+
+@tool(
+    name="create_file",
+    description="Create a new file, or overwrite an existing one (existing files must be declared in plan_edit first). For overwrites, call diff_preview first to show the user what will change. IMPORTANT: Keep file content under 15KB. For large files, create the structure first then use edit_file to add content in stages.",
+    params={
+        "path": {"type": "string", "description": "File path, e.g. C:/Users/test/file.txt"},
+        "content": {"type": "string", "description": "File content to write (max 15KB)"}
+    },
+    required=["path", "content"]
+)
+def tool_create_file(args):
+    path = os.path.normpath(args["path"])
+    content = args["content"]
+    ok, msg = validate_written_file(path, content)
+    if not ok:
+        return f"Error: {msg} — will not write broken content to {path}"
+    existed = os.path.exists(path)
+    if existed:
+        blocked = guard_plan(path)
+        if blocked:
+            return blocked
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    backup_path = backup_file(path) if existed else None
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    # Invalidate cache for this file
+    norm = os.path.normpath(path)
+    _FILE_CACHE.pop((norm, os.path.getmtime(path)), None)
+    _FILE_CACHE.pop((norm, None), None)
+    if existed:
+        return f"Overwrote: {path} (previous version backed up)"
+    return f"Created: {path}"
+
+
+@tool(
+    name="append_file",
+    description="Append text to the end of a file. Use this instead of edit_file when adding new code/content to the end of a file (e.g. adding a <script> block before </body>).",
+    params={
+        "path": {"type": "string", "description": "File path"},
+        "content": {"type": "string", "description": "Text to append to the end of the file"}
+    },
+    required=["path", "content"]
+)
+def tool_append_file(args):
+    path = os.path.normpath(args["path"])
+    content = args["content"]
+    blocked = guard_plan(path)
+    if blocked:
+        return blocked
+    if not os.path.exists(path):
+        return f"Error: file not found: {path}"
+    backup_path = backup_file(path)
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        existing = f.read()
+    with open(path, "w", encoding="utf-8", errors="replace") as f:
+        f.write(existing + content)
+    norm = os.path.normpath(path)
+    _FILE_CACHE.pop((norm, os.path.getmtime(path)), None)
+    _FILE_CACHE.pop((norm, None), None)
+    return f"Appended {len(content)} chars to {path} (backup saved)"
+
+
+@tool(
+    name="insert_after",
+    description="Insert text AFTER a specific line/phrase in a file. Use this when you know what text comes BEFORE where you want to insert. Safer than edit_file for adding code blocks.",
+    params={
+        "path": {"type": "string", "description": "File path"},
+        "after_text": {"type": "string", "description": "Text to find — new content is inserted right AFTER this"},
+        "new_text": {"type": "string", "description": "Text to insert after the found text"}
+    },
+    required=["path", "after_text", "new_text"]
+)
+def tool_insert_after(args):
+    path = os.path.normpath(args["path"])
+    after_text = args["after_text"]
+    new_text = args["new_text"]
+    if not after_text:
+        return "Error: 'after_text' cannot be empty"
+    blocked = guard_plan(path)
+    if blocked:
+        return blocked
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        content = f.read()
+    if after_text not in content:
+        return f"Error: 'after_text' not found in {path}. Use search_files to find the exact text."
+    count = content.count(after_text)
+    new_content = content.replace(after_text, after_text + new_text, 1)
+    ok, msg = validate_written_file(path, new_content)
+    if not ok:
+        return f"Error: {msg}"
+    backup_path = backup_file(path)
+    with open(path, "w", encoding="utf-8", errors="replace") as f:
+        f.write(new_content)
+    norm = os.path.normpath(path)
+    _FILE_CACHE.pop((norm, os.path.getmtime(path)), None)
+    _FILE_CACHE.pop((norm, None), None)
+    return f"Inserted after '{after_text[:50]}...' in {path} (backup saved)"
+
+
+@tool(
+    name="read_file",
+    description="Read any file: text, code, .docx, .xlsx, .csv, .pdf, .md, etc.",
+    params={
+        "path": {"type": "string", "description": "File path to read"}
+    },
+    required=["path"]
+)
+def tool_read_file(args):
+    path = os.path.normpath(args["path"])
+    if not os.path.exists(path):
+        return f"Error: file not found: {path}"
+    # Check if already read this session
+    if path in _READ_HISTORY:
+        entry = _READ_HISTORY[path]
+        entry["read_count"] += 1
+        content = entry["content"]
+        # Check if file was modified since last read
+        try:
+            current_mtime = os.path.getmtime(path)
+            if current_mtime != entry.get("mtime"):
+                # File changed, re-read fully
+                content = read_any_file(path)
+                entry["content"] = content
+                entry["mtime"] = current_mtime
+                entry["read_count"] = 1
+                return content
+        except Exception:
+            pass
+        # Return summary instead of re-reading full content
+        lines = content.count('\n') + 1
+        return f"[Already read {entry['read_count']}x] {os.path.basename(path)}: {len(content):,} chars, {lines} lines. Content is in your message history above — use it directly instead of re-reading."
+    # First read — cache it
+    content = read_any_file(path)
+    try:
+        mtime = os.path.getmtime(path)
+    except Exception:
+        mtime = None
+    _READ_HISTORY[path] = {"content": content, "read_count": 1, "mtime": mtime}
+    return content
+
+
+@tool(
+    name="edit_file",
+    description="Find and replace text in a file. Pass path + old_text + new_text. The old_text must match EXACTLY as it appears in the file (copy from read_file output). Use diff_preview first to verify the change. File must be declared in plan_edit first.",
+    params={
+        "path": {"type": "string", "description": "File path"},
+        "old_text": {"type": "string", "description": "Exact text to find (must match file content exactly)"},
+        "new_text": {"type": "string", "description": "Replacement text"}
+    },
+    required=["path", "old_text", "new_text"]
+)
+def tool_edit_file(args):
+    path = os.path.normpath(args["path"])
+    old_text = args["old_text"]
+    new_text = args["new_text"]
+    if not old_text:
+        return "Error: 'old_text' cannot be empty"
+    blocked = guard_plan(path)
+    if blocked:
+        return blocked
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        content = f.read()
+    if old_text not in content:
+        # Try to help — find closest match
+        lines = content.split('\n')
+        old_lines = old_text.split('\n')
+        first_line = old_lines[0].strip()[:80] if old_lines else ""
+        # Find lines containing the first part of old_text
+        hints = []
+        for i, line in enumerate(lines):
+            if first_line and first_line in line:
+                hints.append(f"  Line {i+1}: {line.strip()[:100]}")
+        hint_msg = ""
+        if hints:
+            hint_msg = f"\nClose matches found:\n" + "\n".join(hints[:5])
+            hint_msg += "\n\nUse EXACT text from the file (copy from read_file output)."
+        return f"Error: text not found in {os.path.basename(path)}.{hint_msg}"
+    count = content.count(old_text)
+    new_content = content.replace(old_text, new_text)
+    ok, msg = validate_written_file(path, new_content)
+    if not ok:
+        return f"Error: {msg} — will not write broken content to {path}"
+    backup_path = backup_file(path)
+    with open(path, "w", encoding="utf-8", errors="replace") as f:
+        f.write(new_content)
+    # Invalidate cache for this file
+    norm = os.path.normpath(path)
+    _FILE_CACHE.pop((norm, os.path.getmtime(path)), None)
+    _FILE_CACHE.pop((norm, None), None)
+    return f"Replaced {count} occurrence(s) in {path} (backup saved)"
+
+
+@tool(
+    name="diff_preview",
+    description="PREVIEW ONLY — shows what would change, writes nothing. Use BEFORE edit_file. For targeted replace: pass path + old_text + new_text. For full rewrite: pass path + new_content. NEVER pass both old_text+new_text AND new_content.",
+    params={
+        "path": {"type": "string", "description": "File path"},
+        "old_text": {"type": "string", "description": "Text to find (use this for targeted replace)"},
+        "new_text": {"type": "string", "description": "Replacement text (must pair with old_text)"},
+        "new_content": {"type": "string", "description": "Full new file content (use this for full rewrite, NOT with old_text)"}
+    },
+    required=["path"]
+)
+def tool_diff_preview(args):
+    path = os.path.normpath(args["path"])
+    new_content = args.get("new_content")
+    old_text = args.get("old_text")
+    new_text = args.get("new_text")
+    existed = os.path.isfile(path)
+
+    # Read-only: never modifies the file, so no plan guard needed
+    if existed:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            current = f.read()
+    else:
+        current = ""
+
+    if new_content is not None:
+        if old_text is not None:
+            return "Error: pass either 'new_content' (full rewrite) OR 'old_text'+'new_text' (targeted replace), not both"
+        mode = "full rewrite" if existed else "new file"
+        proposed = new_content
+    elif old_text is not None:
+        if not old_text:
+            return "Error: 'old_text' cannot be empty"
+        if new_text is None:
+            return "Error: 'new_text' is required when 'old_text' is given (same as edit_file)"
+        if not existed:
+            return f"Error: file not found: {path}"
+        if old_text not in current:
+            return f"Error: text not found in {path}"
+        count = current.count(old_text)
+        proposed = current.replace(old_text, new_text)
+        mode = f"replace {count} occurrence(s)"
+    else:
+        return "Error: provide either 'old_text' + 'new_text' (targeted replace) or 'new_content' (full rewrite)"
+
+    diff = _unified_diff(path, current, proposed)
+    if diff == "(no differences)":
+        return f"No change for {path} ({mode}) — the proposed content is identical to the current file (nothing written)."
+    size_note = f" ({len(current)} -> {len(proposed)} chars)" if existed else " (new file)"
+    return f"Diff preview for {path} — {mode}{size_note} (nothing written):\n\n{diff}"
+
+
+@tool(
+    name="list_directory",
+    description="List files and folders in a directory.",
+    params={
+        "path": {"type": "string", "description": "Directory path, e.g. C:/Users/test or . for current folder"}
+    },
+    required=["path"]
+)
+def tool_list_directory(args):
+    path = os.path.normpath(args["path"])
+    if not os.path.isdir(path):
+        return f"Error: path is not a directory: {path}"
+    entries = os.listdir(path)
+    lines = []
+    for e in sorted(entries):
+        full = os.path.join(path, e)
+        kind = "dir" if os.path.isdir(full) else "file"
+        size = os.path.getsize(full) if os.path.isfile(full) else 0
+        if size >= 1e6:
+            size_str = f"  {size / 1e6:.1f} MB"
+        elif size >= 1e3:
+            size_str = f"  {size / 1e3:.0f} KB"
         else:
-            return f"Unknown tool: {name}"
+            size_str = ""
+        lines.append(f"  {'[DIR] ' if kind == 'dir' else '      '}{e}{size_str}")
+    if not lines:
+        return f"{path} is empty"
+    return "\n".join(lines)
 
+
+@tool(
+    name="create_directory",
+    description="Create a new directory (folder). Creates parent folders too if needed.",
+    params={
+        "path": {"type": "string", "description": "Directory path to create"}
+    },
+    required=["path"]
+)
+def tool_create_directory(args):
+    path = os.path.normpath(args["path"])
+    os.makedirs(path, exist_ok=True)
+    return f"Created directory: {path}"
+
+
+@tool(
+    name="delete_file",
+    description="Delete a file (must be declared in plan_edit first; the user is asked to confirm).",
+    params={
+        "path": {"type": "string", "description": "File path to delete"}
+    },
+    required=["path"]
+)
+def tool_delete_file(args):
+    path = os.path.normpath(args["path"])
+    if not os.path.isfile(path):
+        return f"Error: not a file or not found: {path}"
+    blocked = guard_plan(path)
+    if blocked:
+        return blocked
+    if not confirm_destructive(f"delete file '{path}'"):
+        return f"Delete cancelled by user: {path}"
+    backup_path = backup_file(path)
+    os.remove(path)
+    backup_note = " (backup saved — use restore_file to recover it)" if backup_path else " (warning: no backup could be saved)"
+    return f"Deleted: {path}{backup_note}"
+
+
+@tool(
+    name="delete_directory",
+    description="Delete a directory and all its contents (must be declared in plan_edit first; the user is asked to confirm).",
+    params={
+        "path": {"type": "string", "description": "Directory path to delete"}
+    },
+    required=["path"]
+)
+def tool_delete_directory(args):
+    path = os.path.normpath(args["path"])
+    if not os.path.isdir(path):
+        return f"Error: not a directory or not found: {path}"
+    blocked = guard_plan(path)
+    if blocked:
+        return blocked
+    if not confirm_destructive(f"delete directory '{path}' and all its contents"):
+        return f"Delete cancelled by user: {path}"
+    backup_path = backup_dir(path)
+    shutil.rmtree(path)
+    backup_note = " (backup saved — use restore_file to recover it)" if backup_path else " (warning: no backup could be saved)"
+    return f"Deleted directory: {path}{backup_note}"
+
+
+@tool(
+    name="move_file",
+    description="Move or rename a file or directory (source must be declared in plan_edit first).",
+    params={
+        "source": {"type": "string", "description": "Current path"},
+        "destination": {"type": "string", "description": "New path"}
+    },
+    required=["source", "destination"]
+)
+def tool_move_file(args):
+    src = os.path.normpath(args["source"])
+    dst = os.path.normpath(args["destination"])
+    blocked = guard_plan(src)
+    if blocked:
+        return blocked
+    # Moving onto an existing destination would destroy it — guard & back it up too
+    if os.path.exists(dst) and _norm(src) != _norm(dst):
+        blocked = guard_plan(dst)
+        if blocked:
+            return blocked
+        if os.path.isfile(dst):
+            backup_file(dst)
+        elif os.path.isdir(dst):
+            backup_dir(dst)
+    parent = os.path.dirname(dst)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if os.path.isfile(src):
+        backup_file(src)
+    elif os.path.isdir(src):
+        backup_dir(src)
+    shutil.move(src, dst)
+    return f"Moved: {src} -> {dst} (backup saved)"
+
+
+@tool(
+    name="copy_file",
+    description="Copy a file or folder to a new location (overwriting an existing destination must be declared in plan_edit first).",
+    params={
+        "source": {"type": "string", "description": "File to copy"},
+        "destination": {"type": "string", "description": "Where to copy it"}
+    },
+    required=["source", "destination"]
+)
+def tool_copy_file(args):
+    src = os.path.normpath(args["source"])
+    dst = os.path.normpath(args["destination"])
+    # Overwriting an existing destination would destroy it — guard & back it up
+    if os.path.exists(dst):
+        blocked = guard_plan(dst)
+        if blocked:
+            return blocked
+        if os.path.isdir(dst):
+            backup_dir(dst)
+        else:
+            backup_file(dst)
+    if os.path.isdir(src):
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+    else:
+        parent = os.path.dirname(dst)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        shutil.copy2(src, dst)
+    return f"Copied: {src} -> {dst} (overwritten target backed up)"
+
+
+@tool(
+    name="file_exists",
+    description="Check if a file or directory exists.",
+    params={
+        "path": {"type": "string", "description": "Path to check"}
+    },
+    required=["path"]
+)
+def tool_file_exists(args):
+    path = os.path.normpath(args["path"])
+    exists = os.path.exists(path)
+    kind = "directory" if os.path.isdir(path) else "file" if os.path.isfile(path) else "not found"
+    return f"{path}: exists={exists}, type={kind}"
+
+
+# Command cache for deduplication
+_CMD_CACHE = {}  # {command: {"result": str, "count": int}}
+_CMD_CACHE_MAX = 20
+
+# Patterns that indicate file reading via powershell/cmd
+_FILE_READ_PATTERNS = [
+    "get-content", "type ", "cat ", "more ", "select-string",
+    "findstr", "gc ", "get-content"
+]
+
+def _extract_file_from_cmd(cmd):
+    """Try to extract a file path from a powershell/cmd read command."""
+    import re
+    cmd_lower = cmd.lower()
+    
+    # Get-Content with single quotes: Get-Content 'path' or Get-Content 'path' |
+    m = re.search(r"get-content\s+['\"]([^'\"|]+?)['\"]?\s*[|\)]", cmd_lower)
+    if m:
+        return os.path.normpath(m.group(1).strip())
+    
+    # Get-Content with single quotes at end: Get-Content 'path'
+    m = re.search(r"get-content\s+['\"]([^'\"|]+?)['\"]?\s*$", cmd_lower)
+    if m:
+        return os.path.normpath(m.group(1).strip())
+    
+    # Get-Content nested: "Get-Content 'path'" or (Get-Content 'path')
+    m = re.search(r"['\"]get-content\s+['\"]([^'\"]+)['\"]", cmd_lower)
+    if m:
+        return os.path.normpath(m.group(1).strip())
+    
+    # Type command: type path
+    m = re.search(r"\btype\s+['\"]?([^'\"&|]+)", cmd_lower)
+    if m:
+        return os.path.normpath(m.group(1).strip())
+    
+    return None
+
+@tool(
+    name="run_command",
+    description="Run a Windows shell command. Use for anything the file tools can't do.",
+    params={
+        "command": {"type": "string", "description": "Command to run, e.g. dir, echo hello, tasklist"}
+    },
+    required=["command"]
+)
+def tool_run_command(args):
+    cmd = args["command"].strip()
+    # Check if this is reading a file already cached by read_file
+    file_path = _extract_file_from_cmd(cmd)
+    if file_path and file_path in _READ_HISTORY:
+        entry = _READ_HISTORY[file_path]
+        entry["read_count"] += 1
+        content = entry["content"]
+        lines = content.count('\n') + 1
+        return f"[Already read {entry['read_count']}x] {os.path.basename(file_path)}: {len(content):,} chars, {lines} lines. Content is in your message history — use edit_file with exact text from there."
+    # Check for duplicate command
+    if cmd in _CMD_CACHE:
+        entry = _CMD_CACHE[cmd]
+        entry["count"] += 1
+        return f"[Already ran {entry['count']}x] Same command as before. Result: {entry['result'][:200]}..."
+    result = subprocess.run(
+        cmd,
+        shell=True,
+        capture_output=True,
+        text=True
+    )
+    output = result.stdout
+    if result.stderr:
+        output += f"\n[stderr] {result.stderr}"
+    output = output.strip() if output else "(no output)"
+    # Cache the result
+    if len(_CMD_CACHE) >= _CMD_CACHE_MAX:
+        # Remove oldest entry
+        _CMD_CACHE.pop(next(iter(_CMD_CACHE)))
+    _CMD_CACHE[cmd] = {"result": output, "count": 1}
+    return output
+
+
+@tool(
+    name="empty_recycle_bin",
+    description="Empty the Windows Recycle Bin. Permanently deletes all files in it.",
+    params={}
+)
+def tool_empty_recycle_bin(args):
+    result = subprocess.run(
+        ["powershell", "-Command", "Clear-RecycleBin -Force"],
+        capture_output=True, text=True
+    )
+    if result.returncode == 0:
+        return "Recycle Bin emptied."
+    # Fallback: try the system Recycle Bin directory
+    fallback = subprocess.run(
+        ["cmd", "/c", "rd /s /q", "C:\\$Recycle.Bin"],
+        capture_output=True, text=True
+    )
+    if fallback.returncode == 0:
+        return "Recycle Bin emptied (via fallback)."
+    return f"Error emptying Recycle Bin: {result.stderr.strip() or 'command failed (may need admin)'}"
+
+
+# --- Extra capability helpers (OCR, embeddings, search) ---
+
+TEXT_EXTENSIONS = {
+    ".txt", ".md", ".py", ".js", ".json", ".xml", ".html", ".css",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".sh", ".bat",
+    ".ps1", ".log", ".sql", ".r", ".java", ".c", ".cpp", ".h", ".hpp",
+    ".cs", ".rb", ".php", ".go", ".rs", ".ts", ".tsx", ".jsx", ".vue",
+    ".svelte", ".env", ".gitignore", ".dockerfile", ".svg", ".csv", ".tsv"
+}
+
+SEARCH_SKIP_DIRS = {".git", "node_modules", "__pycache__", "venv", ".venv", ".idea", ".vscode"}
+MAX_SEARCH_RESULTS = 50
+MAX_SEARCH_FILE_BYTES = 1_000_000
+
+DEFAULT_EMBED_MODEL = "nomic-embed-text"
+
+EMBED_KEYWORDS = ("embed", "bge", "mxbai", "nomic")
+
+_EMBED_MODEL_CACHE = {"ts": 0.0, "model": None}
+_EMBED_CACHE_FILE = os.path.join(os.getcwd(), ".embed_cache.json")
+EMBED_MODEL_CACHE_TTL = 300  # seconds
+
+
+def _load_embed_cache():
+    if os.path.isfile(_EMBED_CACHE_FILE):
+        try:
+            with open(_EMBED_CACHE_FILE, "r") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and "model" in data and "ts" in data:
+                return data["model"], data["ts"]
+        except Exception:
+            pass
+    return None, 0.0
+
+
+def _save_embed_cache(model):
+    try:
+        with open(_EMBED_CACHE_FILE, "w") as f:
+            json.dump({"model": model, "ts": time.monotonic()}, f)
+    except Exception:
+        pass
+
+
+def is_embed_model(m):
+    """True if a model dict is embedding-capable (capability flag or name hint)."""
+    if m.get("embedding"):
+        return True
+    short = m["short"].lower()
+    return any(k in short for k in EMBED_KEYWORDS)
+
+
+def resolve_embed_model():
+    """Pick an available embedding model from Ollama (e.g. mxbai-embed-large,
+    bge-m3, embeddinggemma), falling back to DEFAULT_EMBED_MODEL. Prefers
+    models Ollama flags as embedding-capable, then name hints. Checks a
+    persistent JSON cache on disk so resolutions survive across sessions,
+    and keeps an in-memory TTL cache for hot calls."""
+    now = time.monotonic()
+    cached_model, cached_ts = _load_embed_cache()
+    if cached_model and now - cached_ts < EMBED_MODEL_CACHE_TTL:
+        _EMBED_MODEL_CACHE["model"] = cached_model
+        _EMBED_MODEL_CACHE["ts"] = cached_ts
+        return cached_model
+    cached_in_memory = _EMBED_MODEL_CACHE["model"]
+    if cached_in_memory and now - _EMBED_MODEL_CACHE["ts"] < EMBED_MODEL_CACHE_TTL:
+        return cached_in_memory
+    model = DEFAULT_EMBED_MODEL
+    try:
+        models = list_all_models()
+        flagged = [m for m in models if m.get("embedding")]
+        pool = flagged or [m for m in models if any(k in m["short"].lower() for k in EMBED_KEYWORDS)]
+        if pool:
+            model = pool[0]["full"]
+    except Exception:
+        pass
+    _EMBED_MODEL_CACHE["model"] = model
+    _EMBED_MODEL_CACHE["ts"] = now
+    _save_embed_cache(model)
+    return model
+
+
+# --- OCR ---
+
+def find_powershell():
+    """Return the available PowerShell executable ('powershell' or 'pwsh'), or None."""
+    for exe in ("powershell", "pwsh"):
+        if shutil.which(exe):
+            return exe
+    return None
+
+
+def _ocr_windows(path):
+    """OCR via Windows.Media.Ocr (Windows 10+, no installs). Returns None on failure."""
+    script = r'''
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+[Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType=WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime] | Out-Null
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:OCR_IMG_PATH)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) { Write-Output "__OCR_NO_ENGINE__"; exit 2 }
+$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+$result.Text
+'''
+    ps = find_powershell()
+    if not ps:
+        return None
+    try:
+        env = dict(os.environ)
+        env["OCR_IMG_PATH"] = path
+        proc = subprocess.run(
+            [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True, text=True, env=env
+        )
+        if proc.returncode != 0:
+            return None
+        text = proc.stdout.strip()
+        if not text or text == "__OCR_NO_ENGINE__":
+            return None
+        return text
+    except Exception:
+        return None
+
+
+def _ocr_tesseract(path):
+    """OCR via Tesseract if installed. Returns None on failure."""
+    exe = shutil.which("tesseract")
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [exe, path, "stdout", "-l", "eng"],
+            capture_output=True, text=True
+        )
+        if proc.returncode != 0:
+            return None
+        text = proc.stdout.strip()
+        return text or None
+    except Exception:
+        return None
+
+
+def _ocr_ollama_vision(path, model=None, exclude=None):
+    """OCR via an Ollama vision/OCR model. Pass model (e.g. 'deepseek-ocr',
+    'glm-ocr') to use a specific one; otherwise auto-pick, preferring models
+    with 'ocr' in the name. exclude skips a model (matched by short or full
+    name) so a failed requested model isn't immediately retried. Returns None
+    on failure."""
+    try:
+        if model:
+            model_full = model
+        else:
+            candidates = list_all_models()
+            if exclude:
+                ex = exclude.lower()
+                candidates = [
+                    m for m in candidates
+                    if m["short"].lower() != ex and m["full"].lower() != ex
+                ]
+            ocr_named = [m for m in candidates if "ocr" in m["short"].lower()]
+            vision_models = [m for m in candidates if m.get("vision")]
+            # Prefer vision-flagged OCR models, then any OCR-named, then any vision model
+            pool = ([m for m in ocr_named if m.get("vision")] or ocr_named or vision_models)
+            if not pool:
+                return None
+            model_full = pool[0]["full"]
+        payload = json.dumps({
+            "model": model_full,
+            "messages": [{
+                "role": "user",
+                "content": "Extract all text from this image verbatim and return only that text. "
+                           "If the image contains no text, reply with exactly: NO_TEXT_FOUND",
+                "images": [encode_image(path)]
+            }],
+            "stream": False
+        }).encode()
+        req = urllib.request.Request(OLLAMA_URL, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req) as resp:
+            data = json.loads(resp.read())
+        text = data.get("message", {}).get("content", "").strip()
+        if not text or "NO_TEXT_FOUND" in text.upper():
+            return None
+        return text
+    except Exception:
+        return None
+
+
+@tool(
+    name="ocr_image",
+    description="Extract text from an image using OCR. Tries the specified Ollama model first (e.g. deepseek-ocr, glm-ocr), then Windows built-in OCR, Tesseract, and an Ollama vision model.",
+    params={
+        "path": {"type": "string", "description": "Path to an image file (jpg, png, bmp, etc.)"},
+        "model": {"type": "string", "description": "Optional Ollama model to use for OCR, e.g. deepseek-ocr or glm-ocr. If omitted, auto-picks an available OCR/vision model."}
+    },
+    required=["path"]
+)
+def tool_ocr_image(args):
+    path = os.path.normpath(args["path"])
+    if not os.path.exists(path):
+        return f"Error: file not found: {path}"
+    requested = (args.get("model") or "").strip()
+    backends = []
+    if requested:
+        backends.append((f"Ollama {requested}", lambda p: _ocr_ollama_vision(p, requested)))
+    backends += [
+        ("Windows OCR", _ocr_windows),
+        ("Tesseract", _ocr_tesseract),
+        # Auto-pick fallback — exclude the requested model so it isn't retried
+        ("Ollama vision", lambda p: _ocr_ollama_vision(p, exclude=requested or None))
+    ]
+    tried = ", ".join(b for b, _ in backends)
+    for backend, fn in backends:
+        text = fn(path)
+        if text:
+            return f"[{backend}] {text}"
+    return (f"Error: OCR could not extract any text from the image (tried {tried}). "
+            "Tip: install Tesseract from https://github.com/UB-MANNHEIM/UB-Mannheim or pull a vision model (ollama pull llava).")
+
+
+# --- Embeddings ---
+
+def get_embedding_batch(model, texts):
+    """Return a list of embedding vectors, one per input text, via Ollama's
+    /api/embed (which accepts a list of inputs in one call)."""
+    payload = json.dumps({"model": model, "input": texts}).encode()
+    req = urllib.request.Request(OLLAMA_EMBED_URL, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise Exception(f"Ollama embed API error ({e.code}): {body[:200]}")
+    embeddings = data.get("embeddings") or []
+    if not embeddings:
+        raise Exception("no embeddings returned")
+    return embeddings
+
+
+def get_embedding(model, text):
+    """Return the embedding vector for a single piece of text."""
+    return get_embedding_batch(model, [text])[0]
+
+
+@tool(
+    name="get_embeddings",
+    description="Get embedding vector(s) for text using Ollama. Pass 'text' for a single text, or 'texts' for a list of texts embedded in one call. Useful for comparing texts by meaning.",
+    params={
+        "text": {"type": "string", "description": "Single text to embed (provide either 'text' or 'texts')"},
+        "texts": {"type": "array", "items": {"type": "string"}, "description": "List of texts to embed in one call (provide either 'text' or 'texts')"},
+        "model": {"type": "string", "description": "Embedding model (default: auto-picks an available one like mxbai-embed-large or bge-m3; override anytime)"}
+    },
+    required=[]
+)
+def tool_get_embeddings(args):
+    model = args.get("model") or resolve_embed_model()
+    texts = args.get("texts")
+    if isinstance(texts, list) and texts:
+        try:
+            vecs = get_embedding_batch(model, texts)
+        except Exception as e:
+            return f"Error: {e} (tip: run 'ollama pull {DEFAULT_EMBED_MODEL}' and make sure Ollama is running)"
+        lines = [f"Embeddings for '{model}' ({len(vecs[0])} dims) for {len(vecs)} text(s):"]
+        for t, v in zip(texts, vecs):
+            preview = ", ".join(f"{x:.4f}" for x in v[:6])
+            shown = t if len(t) <= 60 else t[:57] + "..."
+            lines.append(f"  \"{shown}\": [{preview}, ...]")
+        return "\n".join(lines)
+    single = args.get("text")
+    if not single:
+        return "Error: provide either 'text' (single) or 'texts' (list of texts)"
+    try:
+        emb = get_embedding(model, single)
+    except Exception as e:
+        return f"Error: {e} (tip: run 'ollama pull {DEFAULT_EMBED_MODEL}' and make sure Ollama is running)"
+    preview = ", ".join(f"{x:.4f}" for x in emb[:8])
+    return f"Embedding for '{model}' ({len(emb)} dims): [{preview}, ...]"
+
+
+@tool(
+    name="cosine_similarity",
+    description="Compute cosine similarity (0 to 1) between two texts using embeddings. 1.0 = identical meaning, 0 = unrelated.",
+    params={
+        "text_a": {"type": "string", "description": "First text"},
+        "text_b": {"type": "string", "description": "Second text"},
+        "model": {"type": "string", "description": "Embedding model (default: auto-picks an available one like mxbai-embed-large or bge-m3)"}
+    },
+    required=["text_a", "text_b"]
+)
+def tool_cosine_similarity(args):
+    model = args.get("model") or resolve_embed_model()
+    try:
+        a = get_embedding(model, args["text_a"])
+        b = get_embedding(model, args["text_b"])
+    except Exception as e:
+        return f"Error: {e} (tip: run 'ollama pull {DEFAULT_EMBED_MODEL}' and make sure Ollama is running)"
+    if len(a) != len(b):
+        return f"Error: embedding dimension mismatch ({len(a)} vs {len(b)})"
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    if na == 0 or nb == 0:
+        return "Cosine similarity: 0 (a text produced a zero vector)"
+    return f"Cosine similarity: {dot / (na * nb):.4f} (1.0 = identical meaning, 0 = unrelated)"
+
+
+# --- More tools ---
+
+@tool(
+    name="search_files",
+    description="Search for text inside files in a directory tree (grep-like). Supports OR queries with | separator (e.g. 'todo|fixme|hack'). Returns matching file paths, line numbers and lines.",
+    params={
+        "path": {"type": "string", "description": "Directory or file to search in"},
+        "query": {"type": "string", "description": "Text to search for. Use | to separate multiple terms for OR search (e.g. 'TODO|FIXME|HACK')"},
+        "case_sensitive": {"type": "boolean", "description": "Match case exactly (default: false)"},
+        "max_per_file": {"type": "integer", "description": "Max matches per file (default: 10)"}
+    },
+    required=["path", "query"]
+)
+def tool_search_files(args):
+    root = os.path.normpath(args["path"])
+    query = args["query"]
+    case_sensitive = bool(args.get("case_sensitive", False))
+    max_per_file = int(args.get("max_per_file", 10))
+    
+    # Support OR queries with | separator
+    if "|" in query:
+        needles = [q.strip() for q in query.split("|") if q.strip()]
+        if not case_sensitive:
+            needles = [n.lower() for n in needles]
+    else:
+        needles = [query if case_sensitive else query.lower()]
+    
+    matches = []
+
+    # If path is a file, search within that file only
+    if os.path.isfile(root):
+        try:
+            with open(root, "r", encoding="utf-8", errors="replace") as f:
+                file_matches = 0
+                for lineno, line in enumerate(f, 1):
+                    if file_matches >= max_per_file:
+                        break
+                    check = line if case_sensitive else line.lower()
+                    if any(n in check for n in needles):
+                        shown = line.strip()
+                        if len(shown) > 150:
+                            shown = shown[:150] + "..."
+                        matches.append(f"{os.path.basename(root)}:{lineno}: {shown}")
+                        file_matches += 1
+        except Exception:
+            return f"Error: could not read {root}"
+        if not matches:
+            return f"No matches for '{query}' in {os.path.basename(root)}"
+        return "\n".join(matches)
+
+    if not os.path.isdir(root):
+        return f"Error: path not found: {root}"
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SEARCH_SKIP_DIRS]
+        for fname in filenames:
+            if len(matches) >= MAX_SEARCH_RESULTS:
+                break
+            if os.path.splitext(fname)[1].lower() not in TEXT_EXTENSIONS:
+                continue
+            fpath = os.path.join(dirpath, fname)
+            try:
+                if os.path.getsize(fpath) > MAX_SEARCH_FILE_BYTES:
+                    continue
+                with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                    file_matches = 0
+                    for lineno, line in enumerate(f, 1):
+                        if file_matches >= max_per_file:
+                            break
+                        check = line if case_sensitive else line.lower()
+                        if any(n in check for n in needles):
+                            shown = line.strip()
+                            if len(shown) > 150:
+                                shown = shown[:150] + "..."
+                            matches.append(f"{os.path.relpath(fpath, root)}:{lineno}: {shown}")
+                            file_matches += 1
+                            if len(matches) >= MAX_SEARCH_RESULTS:
+                                break
+            except Exception:
+                continue
+    if not matches:
+        return f"No matches for '{query}' in {root}"
+    out = f"Found {len(matches)} match(es) for '{query}' in {root}:\n" + "\n".join(matches)
+    if len(matches) >= MAX_SEARCH_RESULTS:
+        out += f"\n...(truncated at {MAX_SEARCH_RESULTS} matches)"
+    return out
+
+
+@tool(
+    name="get_time",
+    description="Get the current date and time.",
+    params={}
+)
+def tool_get_time(args):
+    now = datetime.now().astimezone()
+    return f"Current date/time: {now.strftime('%Y-%m-%d %H:%M:%S %z')} ({now.strftime('%A')})"
+
+
+@tool(
+    name="zip_create",
+    description="Compress a file or folder into a .zip archive.",
+    params={
+        "source": {"type": "string", "description": "File or folder to compress"},
+        "destination": {"type": "string", "description": "Output .zip file path"}
+    },
+    required=["source", "destination"]
+)
+def tool_zip_create(args):
+    src = os.path.normpath(args["source"])
+    dst = os.path.normpath(args["destination"])
+    if not os.path.exists(src):
+        return f"Error: source not found: {src}"
+    parent = os.path.dirname(dst)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+        if os.path.isdir(src):
+            base = os.path.dirname(src) or "."
+            for dirpath, dirnames, filenames in os.walk(src):
+                for fname in filenames:
+                    fpath = os.path.join(dirpath, fname)
+                    z.write(fpath, os.path.relpath(fpath, base))
+        else:
+            z.write(src, os.path.basename(src))
+    return f"Created archive: {dst}"
+
+
+@tool(
+    name="zip_extract",
+    description="Extract a .zip archive into a folder.",
+    params={
+        "zip_path": {"type": "string", "description": "Path to the .zip file"},
+        "destination": {"type": "string", "description": "Folder to extract into"}
+    },
+    required=["zip_path", "destination"]
+)
+def tool_zip_extract(args):
+    zp = os.path.normpath(args["zip_path"])
+    dst = os.path.normpath(args["destination"])
+    if not os.path.isfile(zp):
+        return f"Error: zip not found: {zp}"
+    os.makedirs(dst, exist_ok=True)
+    with zipfile.ZipFile(zp, "r") as z:
+        # zip-slip protection: refuse members that escape the destination
+        for member in z.infolist():
+            target = os.path.normpath(os.path.join(dst, member.filename))
+            if target != os.path.normpath(dst) and not target.startswith(os.path.normpath(dst) + os.sep):
+                return f"Error: archive contains an unsafe path: {member.filename}"
+        # back up anything the extraction would overwrite
+        for member in z.infolist():
+            target = os.path.normpath(os.path.join(dst, member.filename))
+            if os.path.exists(target):
+                if os.path.isdir(target):
+                    backup_dir(target)
+                else:
+                    backup_file(target)
+        z.extractall(dst)
+    return f"Extracted {len(z.infolist())} entr(y/ies) to {dst}"
+
+
+@tool(
+    name="file_hash",
+    description="Compute the hash (checksum) of a file: MD5 or SHA-256.",
+    params={
+        "path": {"type": "string", "description": "File to hash"},
+        "algorithm": {"type": "string", "description": "md5 or sha256 (default: sha256)"}
+    },
+    required=["path"]
+)
+def tool_file_hash(args):
+    path = os.path.normpath(args["path"])
+    algo = (args.get("algorithm") or "sha256").lower()
+    if algo not in ("md5", "sha256"):
+        return f"Error: unsupported algorithm '{algo}' (use md5 or sha256)"
+    if not os.path.isfile(path):
+        return f"Error: not a file or not found: {path}"
+    h = hashlib.md5() if algo == "md5" else hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return f"{algo.upper()}: {h.hexdigest()}"
+
+
+@tool(
+    name="clipboard_get",
+    description="Read the current text from the Windows clipboard.",
+    params={}
+)
+def tool_clipboard_get(args):
+    ps = find_powershell()
+    if not ps:
+        return "Error: PowerShell not found"
+    try:
+        proc = subprocess.run(
+            [ps, "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+            capture_output=True, text=True
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return "(clipboard is empty or unavailable)"
+        return proc.stdout.strip()
     except Exception as e:
         return f"Error: {e}"
 
 
-# --- Ollama ---
+@tool(
+    name="clipboard_set",
+    description="Write text to the Windows clipboard.",
+    params={
+        "text": {"type": "string", "description": "Text to put on the clipboard"}
+    },
+    required=["text"]
+)
+def tool_clipboard_set(args):
+    ps = find_powershell()
+    if not ps:
+        return "Error: PowerShell not found"
+    try:
+        env = dict(os.environ)
+        env["CLIP_TEXT"] = args["text"]
+        proc = subprocess.run(
+            [ps, "-NoProfile", "-Command", "Set-Clipboard -Value $env:CLIP_TEXT"],
+            capture_output=True, text=True, env=env
+        )
+        if proc.returncode != 0:
+            return f"Error setting clipboard: {proc.stderr.strip()}"
+        return "Clipboard updated."
+    except Exception as e:
+        return f"Error: {e}"
+
+
+@tool(
+    name="web_search",
+    description="Search the internet via DuckDuckGo. Returns titles, URLs, and short snippets for up to 10 results. Use to find documentation, libraries, image URLs, examples, etc.",
+    params={
+        "query": {"type": "string", "description": "Search query"},
+        "num_results": {"type": "integer", "description": "Number of results (1-10, default 5)"}
+    },
+    required=["query"]
+)
+def tool_web_search(args):
+    import html as html_mod
+    query = args["query"]
+    num = min(max(int(args.get("num_results", 5)), 1), 10)
+    results = []
+    
+    # Method 1: DuckDuckGo Instant Answer API (works, no CAPTCHA)
+    try:
+        url = "https://api.duckduckgo.com/?" + urllib.parse.urlencode({"q": query, "format": "json", "no_redirect": "1"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read())
+        # Extract AbstractURL and RelatedTopics
+        if data.get("AbstractURL"):
+            results.append(f"1. {data.get('Heading', query)}\n   {data['AbstractURL']}\n   {data.get('Abstract', '')[:200]}")
+        for topic in data.get("RelatedTopics", [])[:num]:
+            if isinstance(topic, dict) and topic.get("FirstURL"):
+                title = topic.get("Text", topic.get("FirstURL", ""))[:100]
+                results.append(f"{len(results)+1}. {title}\n   {topic['FirstURL']}")
+                if len(results) >= num:
+                    break
+        if results:
+            return "\n\n".join(results[:num])
+    except Exception:
+        pass
+    
+    # Method 2: DuckDuckGo HTML (may hit CAPTCHA)
+    try:
+        url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        })
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            page = resp.read().decode("utf-8", errors="replace")
+        for pattern in [
+            r'<a[^>]+class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>',
+            r'<a[^>]+href="(https?://[^"]*)"[^>]*class="result__a"[^>]*>(.*?)</a>',
+        ]:
+            for match in re.finditer(pattern, page, re.DOTALL):
+                href, title = match.groups()
+                title = re.sub(r'<[^>]+>', '', title).strip()
+                title = html_mod.unescape(title)
+                if "uddg=" in href:
+                    href = urllib.parse.unquote(href.split("uddg=")[1].split("&")[0])
+                if title and href and not href.startswith("/"):
+                    results.append(f"{len(results)+1}. {title}\n   {href}")
+                    if len(results) >= num:
+                        break
+            if results:
+                break
+        if results:
+            return "\n\n".join(results[:num])
+    except Exception:
+        pass
+    
+    # Method 3: Known working URLs for common queries (fallback)
+    known_urls = {
+        "tree": [
+            ("Unsplash Tree Photos", "https://unsplash.com/s/photos/tree"),
+            ("Pexels Tree Photos", "https://www.pexels.com/search/tree/"),
+            ("Pixabay Tree Photos", "https://pixabay.com/images/search/tree/"),
+            ("4K Tree Wallpapers", "https://4kwallpapers.com/search/?q=tree"),
+        ],
+        "forest": [
+            ("Unsplash Forest Photos", "https://unsplash.com/s/photos/forest"),
+            ("Pexels Forest Photos", "https://www.pexels.com/search/forest/"),
+            ("Pixabay Forest Photos", "https://pixabay.com/images/search/forest/"),
+            ("4K Forest Wallpapers", "https://4kwallpapers.com/search/?q=forest"),
+        ],
+        "nature": [
+            ("Unsplash Nature Photos", "https://unsplash.com/s/photos/nature"),
+            ("Pexels Nature Photos", "https://www.pexels.com/search/nature/"),
+            ("Pixabay Nature Photos", "https://pixabay.com/images/search/nature/"),
+        ],
+        "wallpaper": [
+            ("4K Wallpapers", "https://4kwallpapers.com/search/?q=wallpaper"),
+            ("Wallpaper Flare", "https://www.wallpaperflare.com/search/?q=wallpaper"),
+        ],
+        "code": [
+            ("GitHub", "https://github.com/search?q=" + urllib.parse.quote(query)),
+            ("Stack Overflow", "https://stackoverflow.com/search?q=" + urllib.parse.quote(query)),
+        ],
+        "python": [
+            ("Python Docs", "https://docs.python.org/3/"),
+            ("PyPI", "https://pypi.org/search/?q=" + urllib.parse.quote(query)),
+            ("Real Python", "https://realpython.com/search/?q=" + urllib.parse.quote(query)),
+        ],
+        "javascript": [
+            ("MDN Web Docs", "https://developer.mozilla.org/search?q=" + urllib.parse.quote(query)),
+            ("NPM", "https://www.npmjs.com/search?q=" + urllib.parse.quote(query)),
+        ],
+        "download": [
+            ("GitHub Releases", "https://github.com/search?q=" + urllib.parse.quote(query) + "&type=releases"),
+            ("SourceForge", "https://sourceforge.net/projects/?q=" + urllib.parse.quote(query)),
+        ],
+    }
+    query_lower = query.lower()
+    for keyword, urls in known_urls.items():
+        if keyword in query_lower:
+            for title, url in urls[:num]:
+                results.append(f"{len(results)+1}. {title}\n   {url}")
+            if results:
+                return "\n\n".join(results[:num])
+    
+    if not results:
+        return f"No results for '{query}' (search engines blocked, try using known URLs directly with download_url)"
+    return "\n\n".join(results[:num])
+
+
+@tool(
+    name="fetch_url",
+    description="Fetch a web page and return its text content. Use to read documentation, articles, or any web page. Returns cleaned text (no HTML tags).",
+    params={
+        "url": {"type": "string", "description": "URL to fetch"},
+        "max_chars": {"type": "integer", "description": "Max characters to return (default 10000)"}
+    },
+    required=["url"]
+)
+def tool_fetch_url(args):
+    url = args["url"]
+    max_chars = int(args.get("max_chars", 10000))
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        })
+        with urllib.request.urlopen(req) as resp:
+            content_type = resp.headers.get("Content-Type", "")
+            raw = resp.read()
+            if "json" in content_type:
+                return raw.decode("utf-8", errors="replace")[:max_chars]
+            html = raw.decode("utf-8", errors="replace")
+        # Strip HTML tags
+        text = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r'<[^>]+>', ' ', text)
+        text = re.sub(r'\s+', ' ', text).strip()
+        import html as html_mod
+        text = html_mod.unescape(text)
+        if len(text) > max_chars:
+            text = text[:max_chars] + "\n...(truncated)"
+        return text if text else "(empty page)"
+    except Exception as e:
+        return f"Error: {e}"
+
+
+@tool(
+    name="download_url",
+    description="Download a file from a URL and save it to disk.",
+    params={
+        "url": {"type": "string", "description": "URL to download"},
+        "destination": {"type": "string", "description": "Local file path to save to"}
+    },
+    required=["url", "destination"]
+)
+def tool_download_url(args):
+    url = args["url"]
+    dest = os.path.normpath(args["destination"])
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req) as resp:
+            data = resp.read()
+        if os.path.exists(dest):
+            backup_file(dest)
+        with open(dest, "wb") as f:
+            f.write(data)
+        return f"Downloaded: {url} -> {dest} ({len(data):,} bytes)"
+    except Exception as e:
+        return f"Error: {e}"
+
+
+@tool(
+    name="download_youtube",
+    description="Download audio from a YouTube video as MP3. Can also download subtitles. Requires yt-dlp and ffmpeg installed.",
+    params={
+        "url": {"type": "string", "description": "YouTube URL (e.g. https://youtu.be/xxxxx or https://www.youtube.com/watch?v=xxxxx)"},
+        "destination": {"type": "string", "description": "Folder to save the MP3 file to"},
+        "filename": {"type": "string", "description": "Optional: custom filename (without extension). If omitted, uses the video title."},
+        "subtitles": {"type": "boolean", "description": "Optional: also download subtitles (default false)"}
+    },
+    required=["url", "destination"]
+)
+def tool_download_youtube(args):
+    import subprocess
+    import shutil
+    url = args["url"]
+    dest_dir = os.path.normpath(args["destination"])
+    filename = args.get("filename", "")
+    get_subs = bool(args.get("subtitles", False))
+    
+    # Check for yt-dlp
+    yt_dlp_path = shutil.which("yt-dlp")
+    if not yt_dlp_path:
+        return "Error: yt-dlp not found. Install it with: pip install yt-dlp"
+    
+    # Check for ffmpeg
+    ffmpeg_path = shutil.which("ffmpeg") or r"C:\Users\roman\AppData\Local\ffmpeg\ffmpeg.exe"
+    
+    os.makedirs(dest_dir, exist_ok=True)
+    
+    # Build command
+    cmd = [yt_dlp_path, "-x", "--audio-format", "mp3", "--audio-quality", "0"]
+    
+    if filename:
+        cmd.extend(["-o", os.path.join(dest_dir, filename + ".%(ext)s")])
+    else:
+        cmd.extend(["-o", os.path.join(dest_dir, "%(title)s.%(ext)s")])
+    
+    if get_subs:
+        cmd.extend(["--write-subs", "--sub-lang", "en", "--sub-format", "srt"])
+    
+    if ffmpeg_path:
+        cmd.extend(["--ffmpeg-location", os.path.dirname(ffmpeg_path)])
+    
+    cmd.append(url)
+    
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if result.returncode == 0:
+            output_files = []
+            for f in os.listdir(dest_dir):
+                full_path = os.path.join(dest_dir, f)
+                if f.endswith(".mp3") or (get_subs and f.endswith(".srt")):
+                    size = os.path.getsize(full_path)
+                    output_files.append(f"{full_path} ({size:,} bytes)")
+            if output_files:
+                return "Downloaded:\n" + "\n".join(output_files)
+            return "Downloaded but could not find output files"
+        else:
+            return f"Error: {result.stderr[-500:] if result.stderr else 'unknown error'}"
+    except subprocess.TimeoutExpired:
+        return "Error: Download timed out (5 min limit)"
+    except Exception as e:
+        return f"Error: {e}"
+
 
 def list_all_models():
     """Fetch ALL models from Ollama (no tool filter), sorted by size."""
     try:
         req = urllib.request.Request(OLLAMA_MODELS_URL)
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req) as resp:
             data = json.loads(resp.read())
             models = []
             for m in data.get("models", []):
@@ -539,97 +2008,151 @@ def list_all_models():
                     size_str = f"{size / 1e6:.0f} MB"
                 else:
                     size_str = ""
-                short = name.split(":")[0]
-                if "/" in short:
-                    short = short.split("/")[-1]
-                has_tools = "tools" in caps
                 models.append({
                     "full": name,
-                    "short": short,
+                    "short": name.split(":")[0] if ":" in name else name,
                     "size": size_str,
-                    "size_bytes": size,
-                    "tools": has_tools
+                    "tools": "tools" in caps,
+                    "vision": "vision" in caps,
+                    "embedding": "embedding" in caps,
                 })
-            # Sort by file size (smallest first)
-            models.sort(key=lambda m: m["size_bytes"])
             return models
-    except urllib.error.URLError:
-        return []
     except Exception:
         return []
 
 
+def find_model(name):
+    """Find a model by name (partial match). Returns model dict or None."""
+    name_lower = name.lower()
+    for m in list_all_models():
+        if name_lower in m["full"].lower() or name_lower in m["short"].lower():
+            return m
+    return None
+
+
 def pick_model():
+    """Interactive model picker. Returns model dict."""
     all_models = list_all_models()
     if not all_models:
-        print("No models found. Is Ollama running? (ollama serve)")
+        print("No models found. Is Ollama running?")
         sys.exit(1)
+    # Prefer tools+vision models
+    preferred = [m for m in all_models if m["tools"] and m["vision"]]
+    tool_only = [m for m in all_models if m["tools"] and not m["vision"]]
+    no_tools = [m for m in all_models if not m["tools"]]
+    sorted_models = preferred + tool_only + no_tools
 
-    tool_models = [m for m in all_models if m["tools"]]
-
-    max_short = max(len(m["short"]) for m in all_models)
-
-    print(f"All available models:\n")
-    for i, m in enumerate(all_models, 1):
-        size_part = f"  ({m['size']})" if m["size"] else ""
-        tools_tag = " [TOOLS]" if m["tools"] else ""
-        print(f"  {i}. {m['short']:<{max_short}}{size_part}{tools_tag}")
-
-    if tool_models:
-        print(f"\nNote: [TOOLS] models support function/tool calling. Pick any model, but tools won't work on non-tool models.")
-    else:
-        print(f"\nWarning: None of your models support tool/function calling. Chat will still work.")
+    print(f"\nAll available models:\n")
+    for i, m in enumerate(sorted_models, 1):
+        tags = []
+        if m["tools"]:
+            tags.append("[TOOLS]")
+        if m["vision"]:
+            tags.append("[VISION]")
+        if m["embedding"]:
+            tags.append("[EMBED]")
+        tag_str = " ".join(tags)
+        size_str = f"({m['size']})" if m["size"] else ""
+        print(f"  {i:2}. {m['short']:<40} {size_str:<12} {tag_str}")
+    print(f"\nNote: [TOOLS] models support function/tool calling. [VISION] models can see images (use the 'attach' command). [EMBED] models can produce embeddings.\n")
 
     while True:
         try:
-            choice = input(f"\nPick a model [1-{len(all_models)}]: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            sys.exit(0)
-
-        if not choice:
-            continue
-
-        try:
+            choice = input(f"Pick a model [1-{len(sorted_models)}]: ").strip()
             idx = int(choice) - 1
-            if 0 <= idx < len(all_models):
-                chosen = all_models[idx]
-                if not chosen["tools"]:
-                    print(f"Using: {chosen['full']} (no tool support â€” text only)\n")
-                else:
-                    print(f"Using: {chosen['full']}\n")
-                return chosen["full"]
-        except ValueError:
+            if 0 <= idx < len(sorted_models):
+                m = sorted_models[idx]
+                if not m["tools"]:
+                    print(f"\n  {ANSI_YELLOW}Note: {m['short']} is not marked as a tools model by Ollama, but tools will be sent anyway — the model may or may not use them.{ANSI_RESET}\n")
+                return m
+        except (ValueError, EOFError):
             pass
+        print(f"Please enter a number between 1 and {len(sorted_models)}.")
 
-        print("Invalid choice, try again.")
+
+TOOLS = build_tool_schemas()
 
 
-def chat(model, messages):
-    payload = json.dumps({
-        "model": model,
-        "messages": messages,
-        "tools": TOOLS,
-        "stream": False
-    }).encode()
-
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-
+def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None):
+    """Send messages to Ollama and return the assistant message dict.
+    If stream_to_stdout is True, print tokens as they arrive.
+    on_start is called when the first chunk arrives (use to stop thinking animation).
+    If use_tools is False, omit tools from the request."""
+    payload = {"model": model, "messages": messages, "stream": True}
+    if use_tools and TOOLS:
+        payload["tools"] = TOOLS
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(OLLAMA_URL, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=None) as resp:
-            data = json.loads(resp.read())
-            if not isinstance(data, dict) or "message" not in data:
-                raise KeyError("Expected 'message' key in Ollama response")
-            return data["message"]
+        resp = urllib.request.urlopen(req, timeout=None)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
-        raise Exception(f"Ollama API error ({e.code}): {body}")
-    except urllib.error.URLError as e:
-        raise Exception(f"Cannot reach Ollama: {e.reason}")
+        raise Exception(f"Ollama API error ({e.code}): {body[:500]}")
+
+    content_parts = []
+    tool_calls = {}
+    started = False
+
+    try:
+        while True:
+            raw_line = resp.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                chunk = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            if not started:
+                started = True
+                if on_start:
+                    on_start()
+
+            msg = chunk.get("message", {})
+            delta_content = msg.get("content", "")
+            if delta_content:
+                content_parts.append(delta_content)
+                if stream_to_stdout:
+                    sys.stdout.write(delta_content)
+                    sys.stdout.flush()
+
+            delta_tool_calls = msg.get("tool_calls", [])
+            for tc in delta_tool_calls:
+                fn = tc.get("function", {})
+                idx = tc.get("index", 0)
+                if idx not in tool_calls:
+                    tool_calls[idx] = {"function": {"name": "", "arguments": ""}}
+                if fn.get("name"):
+                    tool_calls[idx]["function"]["name"] = fn["name"]
+                if fn.get("arguments"):
+                    arg_val = fn["arguments"]
+                    if isinstance(arg_val, dict):
+                        arg_val = json.dumps(arg_val, ensure_ascii=False)
+                    tool_calls[idx]["function"]["arguments"] += arg_val
+
+            if chunk.get("done"):
+                break
+    finally:
+        resp.close()
+
+    result = {"role": "assistant", "content": "".join(content_parts)}
+    if tool_calls:
+        tc_list = []
+        for i in sorted(tool_calls.keys()):
+            tc = tool_calls[i]
+            # Parse accumulated arguments string back to dict for Ollama
+            args_str = tc["function"]["arguments"]
+            if isinstance(args_str, str):
+                try:
+                    tc["function"]["arguments"] = json.loads(args_str) if args_str.strip() else {}
+                except json.JSONDecodeError:
+                    tc["function"]["arguments"] = {}
+            tc_list.append(tc)
+        result["tool_calls"] = tc_list
+    return result
 
 
 def load_instructions(path):
@@ -638,11 +2161,41 @@ def load_instructions(path):
 
 
 def main():
+    _PLANNED_FILES.clear()
+    _READ_HISTORY.clear()
+    load_plugins()
+    global selected_model_name, instructions_file
+    # Parse flags from the command line (--color / --no-color / --web).
+    # Last flag wins; all flags are removed so none leak into positional
+    # args. _ANSI_ENABLED is reset so the force flag applies to this session.
+    global _COLOR_FORCE, _ANSI_ENABLED
+    args = sys.argv[1:]
+    _COLOR_FORCE = None
+    _web_mode = False
+    for a in args:
+        if a == "--no-color":
+            _COLOR_FORCE = False
+        elif a == "--color":
+            _COLOR_FORCE = True
+        elif a == "--web":
+            _web_mode = True
+    args = [a for a in args if a not in ("--color", "--no-color", "--web")]
+    sys.argv = [sys.argv[0]] + args
+    _ANSI_ENABLED = None
     if len(sys.argv) > 1:
-        model = sys.argv[1]
+        model_name = sys.argv[1]
+        model_info = find_model(model_name)
+        if model_info is None:
+            print(f"Note: '{model_name}' was not found in Ollama's model list — defaulting to text-only mode.\n")
     else:
-        model = pick_model()
+        chosen = pick_model()
+        model_name = chosen["full"]
+        model_info = chosen
     instructions_file = sys.argv[2] if len(sys.argv) > 2 else "AGENT.md"
+    selected_model_name = model_name
+    if _web_mode:
+        start_web_server()
+        return
 
     try:
         system_prompt = load_instructions(instructions_file)
@@ -650,48 +2203,216 @@ def main():
         print(f"Error: {instructions_file} not found. Create it with your instructions.")
         sys.exit(1)
 
-    print(f"Model: {model}")
-    print(f"Instructions: {instructions_file}")
-    print("Tools: create/read/edit/delete files, list dirs, run commands")
-    print("Commands: 'quit' to exit, 'reload' to re-read instructions, 'ollamalist' to list all models\n")
+    use_tools = True  # Always send tools — let the model decide whether to use them
+    model_has_vision = bool(model_info and model_info.get("vision"))
+
+    if _colors_enabled():
+        print(f"{ANSI_BOLD}Model:{ANSI_RESET} {model_name}")
+        print(f"{ANSI_BOLD}Instructions:{ANSI_RESET} {instructions_file}")
+        if use_tools:
+            print(f"{ANSI_BOLD}Tools:{ANSI_RESET} create/read/edit/delete files, list dirs, run commands")
+        else:
+            print(f"{ANSI_BOLD}Tools:{ANSI_RESET} model does not support tool calling (text only)")
+        if model_has_vision:
+            print(f"{ANSI_BOLD}Vision:{ANSI_RESET} yes — use 'attach <image path>' to send images")
+        print(f"{ANSI_BOLD}Commands:{ANSI_RESET} 'quit', 'reload', 'ollamalist', 'embedlist', 'backups', 'colorcheck', 'attach <path>', 'clearattach', 'help'\n")
+    else:
+        print(f"Model: {model_name}")
+        print(f"Instructions: {instructions_file}")
+        if use_tools:
+            print("Tools: create/read/edit/delete files, list dirs, run commands")
+        else:
+            print("Tools: model does not support tool calling (text only)")
+        if model_has_vision:
+            print("Vision: yes — use 'attach <image path>' to send images")
+        print("Commands: 'quit', 'reload', 'ollamalist', 'embedlist', 'backups', 'colorcheck', 'attach <path>', 'clearattach', 'help'\n")
+    if _COLOR_FORCE is True:
+        print("Colors: forced ON (--color)\n")
+    elif _COLOR_FORCE is False:
+        print("Colors: forced OFF (--no-color)\n")
 
     messages = [{"role": "system", "content": system_prompt}]
+    pending_images = []
 
     while True:
         try:
-            user_input = input("You: ").strip()
+            if _colors_enabled():
+                user_input = input(f"{ANSI_GREEN}You:{ANSI_RESET} ").strip()
+            else:
+                user_input = input("You: ").strip()
         except (EOFError, KeyboardInterrupt):
-            print("\nBye!")
+            if _colors_enabled():
+                print(f"\n{ANSI_CYAN}Bye!{ANSI_RESET}")
+            else:
+                print("\nBye!")
             break
 
         if not user_input:
             continue
 
-        if user_input.lower() == "quit":
+        lower = user_input.lower()
+
+        if lower == "quit":
             break
 
-        if user_input.lower() == "reload":
+        if lower == "reload":
             system_prompt = load_instructions(instructions_file)
             messages = [{"role": "system", "content": system_prompt}]
+            _PLANNED_FILES.clear()
             print(f"Reloaded {instructions_file}\n")
             continue
 
-        if user_input.lower() == "ollamalist":
+        if lower == "ollamalist":
             all_models = list_all_models()
             if not all_models:
                 print("\nNo models found. Is Ollama running?\n")
                 continue
             max_short = max(len(m["short"]) for m in all_models)
-            print(f"\n{'':4}{'MODEL':<{max_short + 2}}{'SIZE':<12}TOOLS")
-            print(f"{'':4}{'-' * (max_short + 2)}{'':<12}{'-----'}")
+            print(f"\n{'':4}{'MODEL':<{max_short + 2}}{'SIZE':<12}{'TOOLS':<8}{'VISION':<8}EMBED")
+            print(f"{'':4}{'-' * (max_short + 2)}{'':<12}{'-----':<8}{'------':<8}{'-----'}")
             for i, m in enumerate(all_models, 1):
                 size_part = m["size"] if m["size"] else "-"
                 tools_tag = "YES" if m["tools"] else "no"
-                print(f"  {i}. {m['short']:<{max_short + 2}}{size_part:<12}{tools_tag}")
+                vision_tag = "YES" if m["vision"] else "no"
+                embed_tag = "YES" if is_embed_model(m) else "no"
+                print(f"  {i}. {m['short']:<{max_short + 2}}{size_part:<12}{tools_tag:<8}{vision_tag:<8}{embed_tag}")
             print()
             continue
 
-        messages.append({"role": "user", "content": user_input})
+        if lower == "embedlist":
+            embed_models = [m for m in list_all_models() if is_embed_model(m)]
+            if not embed_models:
+                print("\nNo embedding-capable models found. Pull one: ollama pull nomic-embed-text\n")
+                continue
+            print("\nEmbedding-capable models:")
+            for i, m in enumerate(embed_models, 1):
+                print(f"  {i}. {m['full']}  ({m['size']})")
+            print("\nVerifying each returns vectors (this loads the models, may take a moment)...")
+            for i, m in enumerate(embed_models, 1):
+                try:
+                    vec = get_embedding(m["full"], "embedding test")
+                    print(f"  {i}. {m['full']} -> OK ({len(vec)} dims)")
+                except Exception as e:
+                    print(f"  {i}. {m['full']} -> FAILED ({e})")
+            print()
+            continue
+
+        if lower == "backups":
+            if not os.path.isdir(BACKUP_DIR):
+                print("\nNo backups yet. Backups are created automatically the first time a file is modified.\n")
+                continue
+            count = 0
+            print(f"\nBackup store: {BACKUP_DIR}")
+            for stamp in sorted(os.listdir(BACKUP_DIR), reverse=True):
+                stamp_dir = os.path.join(BACKUP_DIR, stamp)
+                if not os.path.isdir(stamp_dir):
+                    continue
+                for dirpath, dirnames, filenames in os.walk(stamp_dir):
+                    for fname in filenames:
+                        count += 1
+                        rel = os.path.relpath(os.path.join(dirpath, fname), stamp_dir)
+                        print(f"  [{stamp[:12]}] {rel}")
+            print(f"  ({count} backed-up version(s) — the model can restore any of them with the restore_file tool)\n")
+            continue
+
+        if lower == "colorcheck":
+            ok = _colors_enabled()
+            print(f"\nANSI colors: {'ENABLED' if ok else 'DISABLED'}")
+            print(f"  os.name: {os.name}")
+            print(f"  _COLOR_FORCE: {_COLOR_FORCE}")
+            print(f"  NO_COLOR env: {os.environ.get('NO_COLOR', '(unset)')}")
+            print(f"  FORCE_COLOR env: {os.environ.get('FORCE_COLOR', '(unset)')}")
+            vt_ok = _enable_windows_vt()
+            print(f"  _enable_windows_vt(): {vt_ok}")
+            print(f"  stdout.isatty(): {sys.stdout.isatty()}")
+            print(f"  stdout.fileno(): {sys.stdout.fileno()}")
+            if ok:
+                print(f"\n  {ANSI_RED}RED{ANSI_RESET}  {ANSI_GREEN}GREEN{ANSI_RESET}  {ANSI_YELLOW}YELLOW{ANSI_RESET}  {ANSI_CYAN}CYAN{ANSI_RESET}  {ANSI_BOLD}{ANSI_CYAN}BOLD CYAN{ANSI_RESET}")
+                print("  If you see colored words above, output is colorized.\n")
+            else:
+                print("  No colors — your terminal does not report ANSI support (or NO_COLOR is set).")
+                print("  Tip: launch with 'python agent.py --color' to force colors, or --no-color to disable.\n")
+            continue
+
+        if lower == "help":
+            if _colors_enabled():
+                print(f"{ANSI_BOLD}Commands:{ANSI_RESET}")
+                print(f"  {ANSI_CYAN}quit{ANSI_RESET}            exit the agent")
+                print(f"  {ANSI_CYAN}reload{ANSI_RESET}          re-read AGENT.md without restarting")
+                print(f"  {ANSI_CYAN}ollamalist{ANSI_RESET}      list all models and their capabilities (TOOLS/VISION/EMBED)")
+                print(f"  {ANSI_CYAN}embedlist{ANSI_RESET}       list embedding models and verify they return vectors")
+                print(f"  {ANSI_CYAN}backups{ANSI_RESET}         show the automatic backup store (_agent_backups/)")
+                print(f"  {ANSI_CYAN}colorcheck{ANSI_RESET}      test whether ANSI colors render in this terminal")
+                print(f"  {ANSI_CYAN}attach <path>{ANSI_RESET}   attach an image (jpg/jpeg/png/gif/webp/bmp) to your next message")
+                print(f"  {ANSI_CYAN}attach{ANSI_RESET}          list pending attachments")
+                print(f"  {ANSI_CYAN}clearattach{ANSI_RESET}     remove pending attachments")
+            else:
+                print("Commands:")
+                print("  quit            exit the agent")
+                print("  reload          re-read AGENT.md without restarting")
+                print("  ollamalist      list all models and their capabilities (TOOLS/VISION/EMBED)")
+                print("  embedlist       list embedding models and verify they return vectors")
+                print("  backups         show the automatic backup store (_agent_backups/)")
+                print("  colorcheck      test whether ANSI colors render in this terminal")
+                print("  attach <path>   attach an image (jpg/jpeg/png/gif/webp/bmp) to your next message")
+                print("  attach          list pending attachments")
+                print("  clearattach     remove pending attachments")
+            print()
+            continue
+
+        if lower == "clearattach":
+            pending_images.clear()
+            print("Cleared pending attachments.\n")
+            continue
+
+        attach_operand = None
+        if lower == "attach":
+            attach_operand = ""
+        elif lower.startswith("attach "):
+            attach_operand = user_input[6:].strip()
+
+        if attach_operand is not None:
+            if not attach_operand:
+                if pending_images:
+                    print("Pending images:")
+                    for i, p in enumerate(pending_images, 1):
+                        print(f"  {i}. {p['path']}")
+                    print()
+                else:
+                    print("No pending images. Usage: attach C:/pictures/photo.jpg\n")
+                continue
+            # Only treat as an attach command when the operand looks like a path,
+            # so normal messages starting with "attach" (e.g. "attach this file to...")
+            # aren't hijacked.
+            looks_like_path = (
+                "/" in attach_operand
+                or "\\" in attach_operand
+                or ":" in attach_operand
+                or os.path.splitext(attach_operand)[1].lower() in IMAGE_EXTS
+                or os.path.exists(attach_operand)
+            )
+            if looks_like_path:
+                if not model_has_vision:
+                    if _colors_enabled():
+                        print(f"  {ANSI_YELLOW}[warning] the selected model may not support images{ANSI_RESET}")
+                    else:
+                        print("  [warning] the selected model may not support images")
+                result = attach_image(pending_images, attach_operand)
+                print(f"{result}\n")
+                continue
+            # otherwise fall through and treat as a normal user message
+
+        # Normal user message
+        _PLANNED_FILES.clear()  # each user request gets a fresh plan scope
+        user_msg = {"role": "user", "content": user_input}
+        if pending_images:
+            user_msg["images"] = [p["data"] for p in pending_images]
+            if _colors_enabled():
+                print(f"  {ANSI_YELLOW}[sending {len(pending_images)} attached image(s)]{ANSI_RESET}")
+            else:
+                print(f"  [sending {len(pending_images)} attached image(s)]")
+            pending_images.clear()
+        messages.append(user_msg)
 
         total_start = time.monotonic()
         tools_used = 0
@@ -699,21 +2420,72 @@ def main():
         tool_iterations = 0
         MAX_TOOL_ITERATIONS = 40
 
-        # Tool loop: keep going until model gives a text reply
+            # Tool loop: keep going until model gives a text reply
         while True:
             tool_iterations += 1
             if tool_iterations > MAX_TOOL_ITERATIONS:
-                print(f"\nWarning: Reached max tool iterations ({MAX_TOOL_ITERATIONS}), stopping.\n")
+                if _colors_enabled():
+                    print(f"\n  {ANSI_YELLOW}⚠ Reached max tool iterations ({MAX_TOOL_ITERATIONS}), stopping.{ANSI_RESET}\n")
+                else:
+                    print(f"\nWarning: Reached max tool iterations ({MAX_TOOL_ITERATIONS}), stopping.\n")
                 break
 
-            with Spinner("Thinking"):
-                try:
-                    msg = chat(model, messages)
-                except Exception as e:
+            _thinking_stop = threading.Event()
+            _thinking_start = time.monotonic()
+            _thinking_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            def _thinking_tick():
+                i = 0
+                while not _thinking_stop.is_set():
+                    elapsed = time.monotonic() - _thinking_start
+                    m, s = divmod(int(elapsed), 60)
+                    frame = _thinking_frames[i % len(_thinking_frames)]
+                    if _colors_enabled():
+                        sys.stdout.write(f"\r  {ANSI_CYAN}{frame} Thinking... [{m:02d}:{s:02d}]{ANSI_RESET}  ")
+                    else:
+                        sys.stdout.write(f"\r  {frame} Thinking... [{m:02d}:{s:02d}]  ")
+                    sys.stdout.flush()
+                    i += 1
+                    _thinking_stop.wait(0.08)
+            _thinking_thread = threading.Thread(target=_thinking_tick, daemon=True)
+            _thinking_thread.start()
+
+            try:
+                msg = chat(model_name, messages, use_tools=use_tools, on_start=_thinking_stop.set)
+            except Exception as e:
+                _thinking_stop.set()
+                _thinking_thread.join(timeout=0.5)
+                elapsed_think = time.monotonic() - _thinking_start
+                m, s = divmod(int(elapsed_think), 60)
+                if _colors_enabled():
+                    sys.stdout.write(f"\r  {ANSI_RED}✗{ANSI_RESET} Failed [{m:02d}:{s:02d}]{' ' * 30}\n")
+                    print(f"  {ANSI_RED}Error: {e}{ANSI_RESET}\n")
+                else:
+                    sys.stdout.write(f"\r  FAIL [{m:02d}:{s:02d}]\n")
                     print(f"\nError: {e}\n")
-                    # Remove user message and everything after it
-                    del messages[user_msg_idx:]
-                    break
+                # Preserve context: add error message so model can retry with smaller content
+                messages.append({"role": "assistant", "content": f"[API error: {e}]\nYour tool call was too large. Try again with smaller content — split large files into multiple smaller create_file/edit_file calls."})
+                break
+
+            _thinking_stop.set()
+            _thinking_thread.join(timeout=0.5)
+            elapsed_think = time.monotonic() - _thinking_start
+            m, s = divmod(int(elapsed_think), 60)
+            if _colors_enabled():
+                sys.stdout.write(f"\r  {ANSI_GREEN}✓{ANSI_RESET} {ANSI_CYAN}Done{ANSI_RESET} [{m:02d}:{s:02d}]{' ' * 30}\n")
+            else:
+                sys.stdout.write(f"\r  OK Done [{m:02d}:{s:02d}]\n")
+            sys.stdout.flush()
+
+            # If the model is going to call tools (loop continues), the image has
+            # been seen — drop it from history so later rounds don't re-upload
+            # the base64. Single-shot answers keep it so follow-up questions
+            # about the image still work.
+            if (
+                msg.get("tool_calls")
+                and user_msg_idx < len(messages)
+                and "images" in messages[user_msg_idx]
+            ):
+                del messages[user_msg_idx]["images"]
 
             # Add the assistant message
             messages.append(msg)
@@ -721,9 +2493,12 @@ def main():
             # If no tool calls, we're done
             if not msg.get("tool_calls"):
                 total = time.monotonic() - total_start
-                print(f"\nAssistant: {msg.get('content', '')}")
+                print()  # newline after streaming output
                 if tools_used > 0:
-                    print(f"  [{tools_used} tool call(s), total {fmt_elapsed(total)}]")
+                    if _colors_enabled():
+                        print(f"  {ANSI_GREEN}✓ {tools_used} tool call(s), total {fmt_elapsed(total)}{ANSI_RESET}")
+                    else:
+                        print(f"  OK {tools_used} tool call(s), total {fmt_elapsed(total)}")
                 print()
                 break
 
@@ -737,25 +2512,339 @@ def main():
                     try:
                         tool_args = json.loads(tool_args)
                     except json.JSONDecodeError:
-                        result = f"Error: tool arguments is an invalid JSON string"
+                        result = "Error: tool arguments is an invalid JSON string"
                         messages.append({"role": "tool", "content": result})
                         continue
                 args_str = json.dumps(tool_args, ensure_ascii=False)
                 if len(args_str) > 100:
                     args_str = args_str[:100] + "..."
-                print(f"  > {tool_name}({args_str})")
+                if _colors_enabled():
+                    print(f"  {ANSI_CYAN}> {tool_name}({args_str}){ANSI_RESET}")
+                else:
+                    print(f"  > {tool_name}({args_str})")
                 t0 = time.monotonic()
                 result = exec_tool(tool_name, tool_args)
                 tool_time = time.monotonic() - t0
                 tools_used += 1
-                # Truncate long results
-                if len(result) > 2000:
-                    result = result[:2000] + "\n...(truncated)"
-                preview = result[:200] + ("..." if len(result) > 200 else "")
-                print(f"  < {preview}  [{fmt_elapsed(tool_time)}]")
+                result = show_tool_result(tool_name, result, tool_time)
                 messages.append({"role": "tool", "content": result})
+
+
+# --- Web UI ---
+
+WEB_PORT = 8123
+
+WEB_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ollama Agent</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #1a1a2e; color: #e0e0e0; display: flex; height: 100vh; }
+#sidebar { width: 260px; background: #16213e; border-right: 1px solid #0f3460; display: flex; flex-direction: column; overflow-y: auto; }
+#sidebar h2 { padding: 16px; font-size: 14px; color: #e94560; border-bottom: 1px solid #0f3460; }
+.sidebar-section { padding: 12px 16px; border-bottom: 1px solid #0f3460; }
+.sidebar-section label { display: block; font-size: 11px; text-transform: uppercase; color: #888; margin-bottom: 6px; }
+.sidebar-section select, .sidebar-section input { width: 100%; padding: 6px 8px; background: #0f3460; border: 1px solid #1a1a2e; color: #e0e0e0; border-radius: 4px; font-size: 13px; }
+#chat { flex: 1; display: flex; flex-direction: column; }
+#messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+.msg { max-width: 80%; padding: 10px 14px; border-radius: 12px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-wrap: break-word; }
+.msg.user { background: #0f3460; align-self: flex-end; border-bottom-right-radius: 4px; }
+.msg.assistant { background: #16213e; align-self: flex-start; border-bottom-left-radius: 4px; border: 1px solid #0f3460; }
+.msg.system { background: #1a1a2e; align-self: center; color: #666; font-size: 12px; border: 1px solid #333; }
+.msg.error { background: #3a1a1a; align-self: center; color: #e94560; font-size: 13px; }
+#input-area { padding: 12px 16px; border-top: 1px solid #0f3460; display: flex; gap: 8px; }
+#input { flex: 1; padding: 10px 14px; background: #0f3460; border: 1px solid #1a1a2e; color: #e0e0e0; border-radius: 8px; font-size: 14px; outline: none; }
+#input:focus { border-color: #e94560; }
+#send { padding: 10px 20px; background: #e94560; color: white; border: none; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 600; }
+#send:hover { background: #c73650; }
+#send:disabled { background: #555; cursor: not-allowed; }
+#thinking { padding: 8px 16px; color: #888; font-size: 13px; display: none; }
+.tool-call { background: #0a0a1a; padding: 8px 12px; border-radius: 8px; margin: 4px 0; font-size: 12px; border-left: 3px solid #e94560; }
+.tool-call .fn { color: #e94560; font-weight: 600; }
+.tool-call .result { color: #888; margin-top: 4px; white-space: pre-wrap; max-height: 100px; overflow-y: auto; }
+#toolbar { display: flex; gap: 8px; padding: 8px 16px; border-bottom: 1px solid #0f3460; background: #111; flex-wrap: wrap; }
+#toolbar button { padding: 4px 10px; background: #0f3460; border: 1px solid #1a1a2e; color: #ccc; border-radius: 4px; cursor: pointer; font-size: 12px; }
+#toolbar button:hover { background: #1a1a2e; }
+#toolbar button.active { background: #e94560; color: white; border-color: #e94560; }
+</style>
+</head>
+<body>
+<div id="sidebar">
+<h2>Ollama Agent</h2>
+<div class="sidebar-section">
+<label>Model</label>
+<select id="modelSelect"><option>Loading...</option></select>
+</div>
+<div class="sidebar-section">
+<label>Tools</label>
+<div id="toolsList" style="font-size:12px;color:#aaa;max-height:200px;overflow-y:auto;"></div>
+</div>
+<div class="sidebar-section">
+<label>Actions</label>
+<button id="btnReload" onclick="reload()">Reload Agent</button>
+<button id="btnClear" onclick="clearChat()">Clear Chat</button>
+</div>
+<div class="sidebar-section">
+<label>Status</label>
+<div id="status" style="font-size:12px;color:#888;">Disconnected</div>
+</div>
+</div>
+<div id="chat">
+<div id="toolbar">
+<button id="btnWebMode" onclick="toggleWebMode()">Web Mode</button>
+</div>
+<div id="messages"></div>
+<div id="thinking">Thinking...</div>
+<div id="input-area">
+<input id="input" type="text" placeholder="Type a message..." disabled onkeydown="if(event.key==='Enter')send()">
+<button id="send" onclick="send()" disabled>Send</button>
+</div>
+</div>
+<script>
+let selectedModel = null;
+let tools = [];
+let models = [];
+
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+function addMsg(role, text) {
+const m = document.getElementById('messages');
+const d = document.createElement('div');
+d.className = 'msg ' + role;
+if (role === 'assistant') {
+d.innerHTML = text;
+} else {
+d.textContent = text;
+}
+m.appendChild(d);
+m.scrollTop = m.scrollHeight;
+}
+
+async function api(endpoint, body) {
+try {
+const r = await fetch(endpoint, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body || {})});
+return await r.json();
+} catch(e) {
+addMsg('error', 'Connection error: ' + e.message);
+return {error: e.message};
+}
+}
+
+async function loadModels() {
+const r = await api('/api/models');
+models = r.models || [];
+const sel = document.getElementById('modelSelect');
+sel.innerHTML = '';
+models.forEach((m,i) => {
+const opt = document.createElement('option');
+opt.value = i;
+opt.textContent = m.short + (m.size ? ' (' + m.size + ')' : '');
+if (m.tools) opt.textContent += ' [TOOLS]';
+if (m.vision) opt.textContent += ' [VISION]';
+sel.appendChild(opt);
+});
+if (models.length) {
+sel.selectedIndex = 0;
+selectedModel = models[0].full;
+}
+}
+
+async function loadTools() {
+const r = await api('/api/tools');
+tools = r.tools || [];
+const el = document.getElementById('toolsList');
+el.innerHTML = tools.map(t => '<div>' + esc(t.name) + '</div>').join('');
+}
+
+async function reload() {
+await api('/api/reload');
+addMsg('system', 'Agent reloaded.');
+}
+
+function clearChat() {
+document.getElementById('messages').innerHTML = '';
+}
+
+async function send() {
+const input = document.getElementById('input');
+const btn = document.getElementById('send');
+const text = input.value.trim();
+if (!text) return;
+input.value = '';
+input.disabled = true;
+btn.disabled = true;
+addMsg('user', text);
+document.getElementById('thinking').style.display = 'block';
+
+const payload = { message: text, model: selectedModel };
+const r = await api('/api/chat', payload);
+document.getElementById('thinking').style.display = 'none';
+input.disabled = false;
+btn.disabled = false;
+input.focus();
+
+if (r.error) { addMsg('error', r.error); return; }
+
+let html = '';
+if (r.content) html = esc(r.content);
+if (r.tool_calls && r.tool_calls.length) {
+html += '<div style="margin-top:6px;">';
+r.tool_calls.forEach(tc => {
+const fn = tc.function || {};
+html += '<div class="tool-call"><span class="fn">' + esc(fn.name || 'unknown') + '</span>(' + esc(fn.arguments || '{}') + ')';
+if (tc.result) html += '<div class="result">' + esc(String(tc.result)) + '</div>';
+html += '</div>';
+});
+html += '</div>';
+}
+addMsg('assistant', html);
+}
+
+async function init() {
+await loadModels();
+await loadTools();
+document.getElementById('input').disabled = false;
+document.getElementById('send').disabled = false;
+document.getElementById('input').focus();
+document.getElementById('status').textContent = 'Connected (' + models.length + ' models)';
+setInterval(() => {
+fetch('/api/status').then(r => r.json()).then(d => {
+document.getElementById('status').textContent = d.status || 'OK';
+}).catch(() => {});
+}, 15000);
+}
+init();
+</script>
+</body>
+</html>
+"""
+
+
+class ChatHandler(BaseHTTPRequestHandler):
+    def _write_json(self, code, data):
+        body = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length)) if length else {}
+
+    def log_message(self, format, *args):
+        pass  # silence HTTP logs
+
+    def do_GET(self):
+        if self.path == "/" or self.path == "/index.html":
+            body = WEB_HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/api/tools":
+            tool_list = [{"name": n, "description": t["description"], "params": t["params"]} for n, t in TOOL_REGISTRY.items()]
+            self._write_json(200, {"tools": tool_list})
+        elif self.path == "/api/models":
+            self._write_json(200, {"models": list_all_models()})
+        elif self.path == "/api/status":
+            self._write_json(200, {"status": "running"})
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        if self.path == "/api/chat":
+            body = self._read_body()
+            message = body.get("message", "")
+            model_name = body.get("model") or selected_model_name
+
+            if not message:
+                self._write_json(400, {"error": "No message provided"})
+                return
+
+            try:
+                system_prompt = load_instructions(instructions_file)
+            except FileNotFoundError:
+                system_prompt = "You are a helpful assistant."
+
+            msgs = [{"role": "system", "content": system_prompt}]
+            msgs.append({"role": "user", "content": message})
+
+            try:
+                msg = chat(model_name, msgs, use_tools=True, stream_to_stdout=False)
+                content = msg.get("content", "")
+                tool_calls_raw = msg.get("tool_calls", [])
+                tool_results = []
+
+                iters = 0
+                while tool_calls_raw and iters < 10:
+                    iters += 1
+                    for tc in tool_calls_raw:
+                        fn = tc["function"]
+                        tname = fn["name"]
+                        targs = fn["arguments"]
+                        if isinstance(targs, str):
+                            try:
+                                targs = json.loads(targs)
+                            except (json.JSONDecodeError, TypeError):
+                                targs = {}
+                        tresult = exec_tool(tname, targs)
+                        tool_results.append({"name": tname, "result": tresult[:1000]})
+                        msgs.append({"role": "tool", "content": tresult})
+                    msgs.append({"role": "assistant", "content": content, "tool_calls": tool_calls_raw})
+                    msg = chat(model_name, msgs, use_tools=True, stream_to_stdout=False)
+                    content = msg.get("content", "")
+                    tool_calls_raw = msg.get("tool_calls", [])
+
+                self._write_json(200, {"content": content, "tool_calls": tool_results})
+            except Exception as e:
+                self._write_json(500, {"error": str(e)})
+        elif self.path == "/api/reload":
+            try:
+                system_prompt = load_instructions(instructions_file)
+                self._write_json(200, {"status": "reloaded"})
+            except FileNotFoundError:
+                self._write_json(404, {"error": f"{instructions_file} not found"})
+        else:
+            self._write_json(404, {"error": "Not found"})
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+
+_web_server = None
+_web_thread = None
+selected_model_name = None
+instructions_file = "AGENT.md"
+
+
+def start_web_server(port=None):
+    global _web_server, _web_thread, selected_model_name, instructions_file
+    port = port or WEB_PORT
+    server = HTTPServer(("0.0.0.0", port), ChatHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    _web_server = server
+    _web_thread = t
+    print(f"Web UI: http://localhost:{port}")
+
+
+def stop_web_server():
+    global _web_server
+    if _web_server:
+        _web_server.shutdown()
+        _web_server = None
 
 
 if __name__ == "__main__":
     main()
-
