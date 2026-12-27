@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+_agent_backups/
+session.json
+memory.json
+agent.log.jsonl

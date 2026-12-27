@@ -48,6 +48,253 @@ OLLAMA_URL = "http://localhost:11434/api/chat"
 OLLAMA_MODELS_URL = "http://localhost:11434/api/tags"
 OLLAMA_EMBED_URL = "http://localhost:11434/api/embed"
 
+# --- Memory + speed settings (override with environment variables) ---
+# AGENT_NUM_CTX: context window sent to Ollama. 8192 is a good balance;
+#   bigger = remembers more per request but slower first token.
+# AGENT_KEEP_ALIVE: keep the model loaded between messages (no reload wait).
+# AGENT_TOOLS_MODE: auto = send tool schemas only when the message looks
+#   like it needs tools (much faster for plain chat); always / never.
+# AGENT_SESSION_FILE: where conversation history is saved between runs.
+NUM_CTX = int(os.environ.get("AGENT_NUM_CTX", "8192"))
+KEEP_ALIVE = os.environ.get("AGENT_KEEP_ALIVE", "30m")
+TOOLS_MODE = os.environ.get("AGENT_TOOLS_MODE", "auto").strip().lower()
+HISTORY_MESSAGES = int(os.environ.get("AGENT_HISTORY_MESSAGES", "30"))
+HISTORY_CHARS = int(os.environ.get("AGENT_HISTORY_CHARS", "24000"))
+SESSION_FILE = os.environ.get(
+    "AGENT_SESSION_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "session.json"),
+)
+MEMORY_FILE = os.environ.get(
+    "AGENT_MEMORY_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory.json"),
+)
+LOG_FILE = os.environ.get(
+    "AGENT_LOG_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.log.jsonl"),
+)
+# Summarize old turns once history passes this many characters.
+SUMMARY_TRIGGER_CHARS = int(os.environ.get("AGENT_SUMMARY_TRIGGER_CHARS", "16000"))
+SUMMARY_KEEP_MESSAGES = int(os.environ.get("AGENT_SUMMARY_KEEP_MESSAGES", "12"))
+LAST_CHAT_STATS = {}
+
+_TOOL_HINTS = re.compile(
+    r"\b(file|folder|director|read|write|edit|create|delete|remove|move|copy|"
+    r"rename|list|open|run|execute|command|shell|powershell|search|find|grep|"
+    r"download|upload|zip|unzip|clipboard|hash|ocr|image|photo|attach|backup|"
+    r"restore|embed|youtube|url|website|web|internet|time|date|today|now|"
+    r"script|code|program|install|process|kill|disk|drive|remember|forget|memorize)\b"
+    r"|https?://|\.[a-z0-9]{1,5}\b|[a-z]:\\\\",
+    re.IGNORECASE,
+)
+
+
+def needs_tools(text):
+    """True when a message probably needs tools. Plain chat skips the big
+    tool-schema payload, which is the main speed win for small models."""
+    if TOOLS_MODE == "always":
+        return True
+    if TOOLS_MODE == "never":
+        return False
+    return bool(_TOOL_HINTS.search(str(text or "")))
+
+
+def load_session():
+    """Conversation history saved by previous runs (user/assistant text)."""
+    try:
+        with open(SESSION_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    messages = data.get("messages") if isinstance(data, dict) else None
+    if not isinstance(messages, list):
+        return []
+    return [
+        {"role": m["role"], "content": str(m["content"])}
+        for m in messages
+        if isinstance(m, dict)
+        and m.get("role") in ("user", "assistant")
+        and str(m.get("content") or "").strip()
+    ]
+
+
+def load_summary():
+    try:
+        with open(SESSION_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return str(data.get("summary") or "") if isinstance(data, dict) else ""
+    except Exception:
+        return ""
+
+
+def save_session(messages, summary=None):
+    """Persist user/assistant text only: no images, no tool dumps."""
+    clean = [
+        {"role": m["role"], "content": str(m.get("content") or "")}
+        for m in messages
+        if isinstance(m, dict)
+        and m.get("role") in ("user", "assistant")
+        and str(m.get("content") or "").strip()
+    ]
+    if summary is None:
+        summary = load_summary()
+    try:
+        tmp = SESSION_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(
+                {"messages": clean[-HISTORY_MESSAGES:], "summary": summary},
+                f, ensure_ascii=False, indent=2,
+            )
+        os.replace(tmp, SESSION_FILE)
+    except Exception:
+        pass
+
+
+# --- Long-term memory: small facts, injected every turn ---
+# memory.json: {"facts": [{"key": "name", "value": "Ionel"}, ...]}
+
+def load_facts():
+    try:
+        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    facts = data.get("facts") if isinstance(data, dict) else None
+    if not isinstance(facts, list):
+        return []
+    return [
+        {"key": str(x["key"]), "value": str(x.get("value") or "")}
+        for x in facts
+        if isinstance(x, dict) and str(x.get("key") or "").strip()
+    ]
+
+
+def save_facts(facts):
+    tmp = MEMORY_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"facts": facts}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, MEMORY_FILE)
+
+
+def remember_fact(key, value):
+    key, value = str(key).strip(), str(value).strip()
+    if not key or not value:
+        return "Error: key and value are required."
+    facts = [f for f in load_facts() if f["key"].lower() != key.lower()]
+    facts.append({"key": key, "value": value})
+    save_facts(facts)
+    return f"Remembered: {key} = {value}"
+
+
+def forget_fact(key):
+    facts = load_facts()
+    kept = [f for f in facts if f["key"].lower() != str(key).strip().lower()]
+    if len(kept) == len(facts):
+        return f"No fact named '{key}'."
+    save_facts(kept)
+    return f"Forgot: {key}"
+
+
+def facts_context(limit=30):
+    facts = load_facts()[-limit:]
+    if not facts:
+        return ""
+    lines = "\n".join(f"- {f['key']}: {f['value']}" for f in facts)
+    return (
+        "\n\nKnown facts about the user (long-term memory; answer from "
+        "these directly, do not search files for them):\n" + lines
+    )
+
+
+def system_with_memory(system_prompt):
+    """System prompt + long-term facts + summary of older conversation."""
+    out = str(system_prompt or "") + facts_context()
+    summary = load_summary()
+    if summary:
+        out += "\n\nSummary of earlier conversation:\n" + summary
+    return out
+
+
+def log_event(event, **fields):
+    """Append one JSON line to agent.log.jsonl. Never raises."""
+    try:
+        record = {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "event": event,
+            **fields,
+        }
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def trim_messages(messages):
+    """Copy of messages that fits the history budget: system prompt plus the
+    newest turns. Old tool output is truncated first, it is the bulkiest."""
+    if not messages:
+        return []
+    system = [messages[0]] if messages[0].get("role") == "system" else []
+    rest = messages[len(system):]
+    chosen, used = [], 0
+    for message in reversed(rest):
+        content = str(message.get("content") or "")
+        if message.get("role") == "tool" and len(content) > 1500:
+            content = content[:1500] + "\n[tool output trimmed]"
+        room = HISTORY_CHARS - used
+        if room <= 0 or len(chosen) >= HISTORY_MESSAGES:
+            break
+        if len(content) > room:
+            if chosen:
+                break
+            content = content[:room] + "\n[trimmed]"
+        chosen.append({**message, "content": content})
+        used += len(content)
+    chosen.reverse()
+    return system + chosen
+
+def maybe_compact(messages, model):
+    """Summarize old turns when history grows, keep the newest ones verbatim.
+
+    Returns the (possibly shorter) message list. The summary is stored in
+    session.json and injected into the system prompt by system_with_memory(),
+    so nothing important is lost when old turns drop out of the window.
+    """
+    body = [m for m in messages if m.get("role") in ("user", "assistant")]
+    total = sum(len(str(m.get("content") or "")) for m in body)
+    if total < SUMMARY_TRIGGER_CHARS or len(body) <= SUMMARY_KEEP_MESSAGES:
+        return messages
+    old, recent = body[:-SUMMARY_KEEP_MESSAGES], body[-SUMMARY_KEEP_MESSAGES:]
+    transcript = "\n".join(
+        f"{m['role']}: {str(m.get('content') or '')[:1000]}" for m in old
+    )
+    previous = load_summary()
+    prompt = (
+        "Summarize this conversation for future context. Keep names, facts, "
+        "decisions, file paths, ids, open tasks and anything the user asked "
+        "to remember. Be brief, plain text, no preamble.\n\n"
+        + (f"Previous summary:\n{previous}\n\n" if previous else "")
+        + "Conversation:\n" + transcript
+    )
+    try:
+        reply = chat(
+            model,
+            [{"role": "user", "content": prompt}],
+            use_tools=False,
+            stream_to_stdout=False,
+        )
+        summary = str(reply.get("content") or "").strip()
+    except Exception as e:
+        log_event("summary_failed", error=str(e))
+        return messages
+    if not summary:
+        return messages
+    system = [messages[0]] if messages and messages[0].get("role") == "system" else []
+    compacted = system + recent
+    save_session(compacted, summary=summary)
+    log_event("summary", old_messages=len(old), summary_chars=len(summary))
+    return compacted
+
+
 # File content cache: {(path, mtime): content}
 # Avoids re-reading the same file when the model calls read_file multiple times.
 _FILE_CACHE = {}
@@ -453,17 +700,41 @@ def confirm_destructive(what):
 TOOL_REGISTRY = {}
 
 
+_DESTRUCTIVE_CMD = re.compile(
+    r"\b(del|erase|rmdir|rd|rm|format|shutdown|restart|reg\s+delete|"
+    r"Remove-Item|Clear-RecycleBin|Stop-Process|taskkill)\b",
+    re.IGNORECASE,
+)
+
+
 def exec_tool(name, args):
     """Look up a tool by name in the registry and execute it with the given args."""
     entry = TOOL_REGISTRY.get(name)
     if not entry:
         return f"Error: unknown tool '{name}'"
+    # Destructive shell commands need a human yes, even though delete_file
+    # and delete_directory already ask inside their own implementations.
+    if name == "run_command":
+        command = str((args or {}).get("command") or "")
+        if _DESTRUCTIVE_CMD.search(command) and not confirm_destructive(
+            f"run destructive command: {command[:160]}"
+        ):
+            log_event("tool_denied", tool=name, command=command[:200])
+            return "Error: user denied this destructive command."
+    started = time.monotonic()
     try:
         result = entry["fn"](args)
         if not isinstance(result, str):
             result = json.dumps(result, ensure_ascii=False, indent=2) if isinstance(result, (dict, list)) else str(result)
+        log_event(
+            "tool", tool=name, ok=not result.startswith("Error"),
+            elapsed_s=round(time.monotonic() - started, 2),
+            result_chars=len(result),
+        )
         return result
     except Exception as e:
+        log_event("tool", tool=name, ok=False,
+                  elapsed_s=round(time.monotonic() - started, 2), error=str(e))
         return f"Error executing {name}: {e}"
 
 
@@ -1515,6 +1786,41 @@ def tool_cosine_similarity(args):
     return f"Cosine similarity: {dot / (na * nb):.4f} (1.0 = identical meaning, 0 = unrelated)"
 
 
+@tool(
+    name="remember_fact",
+    description="Save a long-term fact about the user (name, preference, project, code word). Facts are shown to you every turn. Use when the user says remember / my name is / I prefer, or shares something worth keeping.",
+    params={
+        "key": {"type": "string", "description": "Short key, e.g. name, favourite_colour, code_word"},
+        "value": {"type": "string", "description": "The fact to remember"},
+    },
+    required=["key", "value"],
+)
+def tool_remember_fact(args):
+    return remember_fact(args.get("key", ""), args.get("value", ""))
+
+
+@tool(
+    name="recall_facts",
+    description="List long-term facts saved about the user. Usually not needed: facts are already in your system prompt.",
+    params={},
+)
+def tool_recall_facts(args):
+    facts = load_facts()
+    if not facts:
+        return "No long-term facts saved yet."
+    return "\n".join(f"- {f['key']}: {f['value']}" for f in facts)
+
+
+@tool(
+    name="forget_fact",
+    description="Delete one long-term fact by key.",
+    params={"key": {"type": "string", "description": "Key of the fact to forget"}},
+    required=["key"],
+)
+def tool_forget_fact(args):
+    return forget_fact(args.get("key", ""))
+
+
 # --- More tools ---
 
 @tool(
@@ -2078,7 +2384,13 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None):
     If stream_to_stdout is True, print tokens as they arrive.
     on_start is called when the first chunk arrives (use to stop thinking animation).
     If use_tools is False, omit tools from the request."""
-    payload = {"model": model, "messages": messages, "stream": True}
+    payload = {
+        "model": model,
+        "messages": trim_messages(messages),
+        "stream": True,
+        "keep_alive": KEEP_ALIVE,
+        "options": {"num_ctx": NUM_CTX},
+    }
     if use_tools and TOOLS:
         payload["tools"] = TOOLS
     data = json.dumps(payload).encode()
@@ -2092,6 +2404,8 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None):
     content_parts = []
     tool_calls = {}
     started = False
+    started_at = time.monotonic()
+    prompt_chars = sum(len(str(m.get("content") or "")) for m in payload["messages"])
 
     try:
         while True:
@@ -2134,6 +2448,21 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None):
                     tool_calls[idx]["function"]["arguments"] += arg_val
 
             if chunk.get("done"):
+                # Ollama reports real token counts here; keep them for logs.
+                LAST_CHAT_STATS.clear()
+                LAST_CHAT_STATS.update({
+                    "model": model,
+                    "prompt_chars": prompt_chars,
+                    "prompt_tokens": chunk.get("prompt_eval_count"),
+                    "output_tokens": chunk.get("eval_count"),
+                    "tools_sent": bool(payload.get("tools")),
+                    "elapsed_s": round(time.monotonic() - started_at, 2),
+                })
+                if chunk.get("eval_count") and chunk.get("eval_duration"):
+                    LAST_CHAT_STATS["tokens_per_s"] = round(
+                        chunk["eval_count"] / (chunk["eval_duration"] / 1e9), 1
+                    )
+                log_event("chat", **LAST_CHAT_STATS)
                 break
     finally:
         resp.close()
@@ -2164,6 +2493,9 @@ def main():
     _PLANNED_FILES.clear()
     _READ_HISTORY.clear()
     load_plugins()
+    # TOOLS was built at import time, before plugins registered themselves.
+    global TOOLS
+    TOOLS = build_tool_schemas()
     global selected_model_name, instructions_file
     # Parse flags from the command line (--color / --no-color / --web).
     # Last flag wins; all flags are removed so none leak into positional
@@ -2231,7 +2563,10 @@ def main():
     elif _COLOR_FORCE is False:
         print("Colors: forced OFF (--no-color)\n")
 
-    messages = [{"role": "system", "content": system_prompt}]
+    messages = [{"role": "system", "content": system_with_memory(system_prompt)}] + load_session()
+    if len(messages) > 1:
+        print(f"Restored {len(messages) - 1} message(s) from {SESSION_FILE} "
+              f"(type 'clear' for a fresh chat)\n")
     pending_images = []
 
     while True:
@@ -2255,9 +2590,17 @@ def main():
         if lower == "quit":
             break
 
+        if lower in ("clear", "new"):
+            messages = [{"role": "system", "content": system_with_memory(system_prompt)}]
+            save_session(messages, summary="")
+            _PLANNED_FILES.clear()
+            print("Conversation cleared.\n")
+            continue
+
         if lower == "reload":
             system_prompt = load_instructions(instructions_file)
-            messages = [{"role": "system", "content": system_prompt}]
+            # Keep the conversation, only refresh the instructions.
+            messages = [{"role": "system", "content": system_with_memory(system_prompt)}] + messages[1:]
             _PLANNED_FILES.clear()
             print(f"Reloaded {instructions_file}\n")
             continue
@@ -2402,8 +2745,33 @@ def main():
                 continue
             # otherwise fall through and treat as a normal user message
 
+        if lower == "memory":
+            facts = load_facts()
+            print("\nLong-term facts:" if facts else "\nNo long-term facts yet.")
+            for fact in facts:
+                print(f"  {fact['key']}: {fact['value']}")
+            summary = load_summary()
+            if summary:
+                print(f"\nConversation summary:\n{summary}")
+            print()
+            continue
+
+        if lower.startswith("remember "):
+            # remember key = value
+            rest = user_input[len("remember "):]
+            if "=" in rest:
+                key, value = rest.split("=", 1)
+                print(remember_fact(key, value) + "\n")
+                messages[0] = {"role": "system", "content": system_with_memory(system_prompt)}
+            else:
+                print("Usage: remember key = value\n")
+            continue
+
         # Normal user message
         _PLANNED_FILES.clear()  # each user request gets a fresh plan scope
+        # Refresh facts/summary and compact old turns before they slow us down.
+        messages[0] = {"role": "system", "content": system_with_memory(system_prompt)}
+        messages = maybe_compact(messages, model_name)
         user_msg = {"role": "user", "content": user_input}
         if pending_images:
             user_msg["images"] = [p["data"] for p in pending_images]
@@ -2450,7 +2818,14 @@ def main():
             _thinking_thread.start()
 
             try:
-                msg = chat(model_name, messages, use_tools=use_tools, on_start=_thinking_stop.set)
+                msg = chat(
+                    model_name,
+                    messages,
+                    # After a tool call, always keep tools available so the
+                    # model can continue; first round only if it looks needed.
+                    use_tools=use_tools and (tools_used > 0 or needs_tools(user_input)),
+                    on_start=_thinking_stop.set,
+                )
             except Exception as e:
                 _thinking_stop.set()
                 _thinking_thread.join(timeout=0.5)
@@ -2500,6 +2875,16 @@ def main():
                     else:
                         print(f"  OK {tools_used} tool call(s), total {fmt_elapsed(total)}")
                 print()
+                if LAST_CHAT_STATS:
+                    stats = LAST_CHAT_STATS
+                    print(
+                        f"  [{stats.get('elapsed_s', '?')}s"
+                        f" prompt={stats.get('prompt_tokens') or stats.get('prompt_chars')} tok/chars"
+                        f" out={stats.get('output_tokens')} tok"
+                        f" {stats.get('tokens_per_s', '')} tok/s"
+                        f" tools={'yes' if stats.get('tools_sent') else 'no'}]\n"
+                    )
+                save_session(messages)
                 break
 
             # Execute each tool call
@@ -2664,8 +3049,9 @@ await api('/api/reload');
 addMsg('system', 'Agent reloaded.');
 }
 
-function clearChat() {
+async function clearChat() {
 document.getElementById('messages').innerHTML = '';
+await api('/api/clear', {});
 }
 
 async function send() {
@@ -2773,11 +3159,19 @@ class ChatHandler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 system_prompt = "You are a helpful assistant."
 
-            msgs = [{"role": "system", "content": system_prompt}]
+            # Persistent web history: follow-ups work and survive restarts.
+            history = load_session()
+            msgs = [{"role": "system", "content": system_with_memory(system_prompt)}]
+            msgs.extend(history)
+            msgs = maybe_compact(msgs, model_name)
             msgs.append({"role": "user", "content": message})
 
             try:
-                msg = chat(model_name, msgs, use_tools=True, stream_to_stdout=False)
+                msg = chat(
+                    model_name, msgs,
+                    use_tools=needs_tools(message),
+                    stream_to_stdout=False,
+                )
                 content = msg.get("content", "")
                 tool_calls_raw = msg.get("tool_calls", [])
                 tool_results = []
@@ -2785,6 +3179,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                 iters = 0
                 while tool_calls_raw and iters < 10:
                     iters += 1
+                    # Assistant tool-call message must come BEFORE tool results.
+                    msgs.append({"role": "assistant", "content": content, "tool_calls": tool_calls_raw})
                     for tc in tool_calls_raw:
                         fn = tc["function"]
                         tname = fn["name"]
@@ -2797,14 +3193,18 @@ class ChatHandler(BaseHTTPRequestHandler):
                         tresult = exec_tool(tname, targs)
                         tool_results.append({"name": tname, "result": tresult[:1000]})
                         msgs.append({"role": "tool", "content": tresult})
-                    msgs.append({"role": "assistant", "content": content, "tool_calls": tool_calls_raw})
                     msg = chat(model_name, msgs, use_tools=True, stream_to_stdout=False)
                     content = msg.get("content", "")
                     tool_calls_raw = msg.get("tool_calls", [])
 
+                msgs.append({"role": "assistant", "content": content})
+                save_session(msgs)
                 self._write_json(200, {"content": content, "tool_calls": tool_results})
             except Exception as e:
                 self._write_json(500, {"error": str(e)})
+        elif self.path == "/api/clear":
+            save_session([], summary="")
+            self._write_json(200, {"status": "cleared"})
         elif self.path == "/api/reload":
             try:
                 system_prompt = load_instructions(instructions_file)
