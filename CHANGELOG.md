@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.5.1 — 2026-12-28
+
+Fixes from the calendar-app test on Ionel's PC.
+
+- **Plan guard never blocks**: editing an undeclared file auto-declares
+  it and proceeds (was deadlocking small models after create_file).
+- **Auto-retry once** when Ollama drops the connection (WinError 10054),
+  with a plain-language error if it drops twice.
+- **Completion guard stronger**: 8 continuation nudges (was 3), detects
+  empty <script>/<style> and missing JavaScript, demands ~120-line
+  sections per tool call.
+
 ## 1.5.0 — 2026-12-28
 
 The whole roadmap, in one release. 109 tools, 41 tests passing.
