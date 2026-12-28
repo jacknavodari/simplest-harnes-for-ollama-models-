@@ -607,7 +607,7 @@ class Spinner:
             mins = int(elapsed // 60)
             secs = int(elapsed % 60)
             frame = SPINNER_FRAMES[i % len(SPINNER_FRAMES)]
-            sys.stdout.write(f"\r  {frame} {self.label}... [{mins:02d}:{secs:02d}]")
+            sys.stdout.write("\r  " + _c(frame, ANSI_CYAN, ANSI_BOLD) + " " + _c(f"{self.label}...", ANSI_DIM) + f" [{mins:02d}:{secs:02d}]")
             sys.stdout.flush()
             self._stop.wait(SPINNER_DELAY)
             i += 1
@@ -642,7 +642,17 @@ ANSI_RED = "\033[31m"
 ANSI_GREEN = "\033[32m"
 ANSI_YELLOW = "\033[33m"
 ANSI_CYAN = "\033[36m"
+ANSI_MAGENTA = "\033[35m"
+ANSI_BLUE = "\033[34m"
+ANSI_DIM = "\033[2m"
 ANSI_BOLD = "\033[1m"
+
+
+def _c(text, *codes):
+    """Colorize for the console; plain text when colors are off."""
+    if not codes or not _colors_enabled():
+        return str(text)
+    return "".join(codes) + str(text) + ANSI_RESET
 
 _ANSI_ENABLED = None
 _COLOR_FORCE = None  # set by --color / --no-color CLI flags
@@ -691,6 +701,8 @@ def _colors_enabled():
             enabled = False
         elif os.environ.get("FORCE_COLOR"):
             enabled = True
+        elif not sys.stdout.isatty():
+            enabled = False  # piped/logged output stays clean
         else:
             enabled = _enable_windows_vt()
     except Exception:
@@ -3252,16 +3264,21 @@ def main():
     model_has_vision = bool(model_info and model_info.get("vision"))
 
     if _colors_enabled():
-        print(f"{ANSI_BOLD}Model:{ANSI_RESET} {model_name}")
-        print(f"{ANSI_BOLD}Instructions:{ANSI_RESET} {instructions_file}")
-        if use_tools:
-            print(f"{ANSI_BOLD}Tools:{ANSI_RESET} create/read/edit/delete files, list dirs, run commands")
-        else:
-            print(f"{ANSI_BOLD}Tools:{ANSI_RESET} model does not support tool calling (text only)")
+        bar = _c("=" * 56, ANSI_CYAN)
+        print(bar)
+        print("  " + _c("OHP", ANSI_MAGENTA, ANSI_BOLD) + _c(f"  v{__version__}  ", ANSI_DIM)
+              + _c("local-model harness", ANSI_CYAN))
+        print(bar)
+        print(f"{_c('Model:', ANSI_BOLD, ANSI_GREEN)} {_c(model_name, ANSI_CYAN, ANSI_BOLD)}"
+              f"   {_c('Mode:', ANSI_BOLD, ANSI_GREEN)} {_c(PERMISSION_MODE, ANSI_YELLOW, ANSI_BOLD)}")
+        print(f"{_c('Instructions:', ANSI_BOLD, ANSI_GREEN)} {instructions_file}")
+        print(f"{_c('Tools:', ANSI_BOLD, ANSI_GREEN)} {len(TOOL_REGISTRY)} available "
+              + _c("(relevant ones sent per turn)", ANSI_DIM))
         if model_has_vision:
-            print(f"{ANSI_BOLD}Vision:{ANSI_RESET} yes — use 'attach <image path>' to send images")
-        print(f"{ANSI_BOLD}Commands:{ANSI_RESET} 'quit', 'reload', 'ollamalist', 'embedlist', 'backups', 'colorcheck', 'attach <path>', 'clearattach', 'help'")
-        print(f"{ANSI_BOLD}Stop:{ANSI_RESET} press Esc then X (or Ctrl+C) to stop the agent mid-answer\n")
+            print(f"{_c('Vision:', ANSI_BOLD, ANSI_GREEN)} yes - use 'attach <image path>'")
+        print(f"{_c('Commands:', ANSI_BOLD, ANSI_GREEN)} 'quit', 'reload', 'mode plan|ask|auto', "
+              "'doctor', 'ollamalist', 'backups', 'attach <path>', 'help'")
+        print(f"{_c('Stop:', ANSI_BOLD, ANSI_YELLOW)} press Esc then X (or Ctrl+C) mid-answer\n")
     else:
         print(f"Model: {model_name}")
         print(f"Instructions: {instructions_file}")
@@ -3288,7 +3305,7 @@ def main():
     while True:
         try:
             if _colors_enabled():
-                user_input = input(f"{ANSI_GREEN}You:{ANSI_RESET} {pending_typeahead}")
+                user_input = input(f"{ANSI_BOLD}{ANSI_GREEN}You>{ANSI_RESET} {pending_typeahead}")
             else:
                 user_input = input(f"You: {pending_typeahead}")
             user_input = (pending_typeahead + user_input).strip()
@@ -3681,7 +3698,7 @@ def main():
                     if len(args_str) > 100:
                         args_str = args_str[:100] + "..."
                     if _colors_enabled():
-                        print(f"  {ANSI_CYAN}> {tool_name}({args_str}){ANSI_RESET}")
+                        print(f"  {ANSI_MAGENTA}{ANSI_BOLD}> {tool_name}{ANSI_RESET}{ANSI_DIM}({args_str}){ANSI_RESET}")
                     else:
                         print(f"  > {tool_name}({args_str})")
                     t0 = time.monotonic()
@@ -3697,7 +3714,7 @@ def main():
 
         except (AgentInterrupted, KeyboardInterrupt) as exc:
             partial = getattr(exc, "partial", "")
-            print("\n  Stopped. Type your next message, or 'quit' to exit.\n")
+            print("\n  " + _c("Stopped.", ANSI_YELLOW, ANSI_BOLD) + " Type your next message, or 'quit' to exit.\n")
             if partial:
                 messages.append({"role": "assistant", "content": partial + "\n[stopped by user]"})
             save_session(messages)
