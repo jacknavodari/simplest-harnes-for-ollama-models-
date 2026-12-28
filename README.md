@@ -250,7 +250,7 @@ python agent.py --web
 Opens at `http://localhost:8123` with:
 - Model selector
 - Tool list
-- Full chat interface
+- Full chat interface with token-by-token streaming (tool results appear live too)
 - Same tool registry and chat engine as CLI
 
 ## Model Support

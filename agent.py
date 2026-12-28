@@ -2379,10 +2379,12 @@ def pick_model():
 TOOLS = build_tool_schemas()
 
 
-def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None):
+def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, on_token=None):
     """Send messages to Ollama and return the assistant message dict.
     If stream_to_stdout is True, print tokens as they arrive.
     on_start is called when the first chunk arrives (use to stop thinking animation).
+    on_token, if given, is called with each content delta as it arrives
+    (the web UI uses it to stream tokens to the browser).
     If use_tools is False, omit tools from the request."""
     payload = {
         "model": model,
@@ -2429,6 +2431,8 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None):
             delta_content = msg.get("content", "")
             if delta_content:
                 content_parts.append(delta_content)
+                if on_token:
+                    on_token(delta_content)
                 if stream_to_stdout:
                     sys.stdout.write(delta_content)
                     sys.stdout.flush()
@@ -3006,6 +3010,7 @@ d.textContent = text;
 }
 m.appendChild(d);
 m.scrollTop = m.scrollHeight;
+return d;
 }
 
 async function api(endpoint, body) {
@@ -3065,28 +3070,82 @@ btn.disabled = true;
 addMsg('user', text);
 document.getElementById('thinking').style.display = 'block';
 
-const payload = { message: text, model: selectedModel };
-const r = await api('/api/chat', payload);
+const bubble = addMsg('assistant', '');
+bubble.style.display = 'none';
+let segment = document.createElement('span');
+bubble.appendChild(segment);
+let gotToken = false;
+const messagesEl = document.getElementById('messages');
+function scrollDown() { messagesEl.scrollTop = messagesEl.scrollHeight; }
+function handleEvent(ev) {
+if (ev.type === 'token') {
 document.getElementById('thinking').style.display = 'none';
+gotToken = true;
+bubble.style.display = '';
+segment.textContent += ev.content || '';
+scrollDown();
+} else if (ev.type === 'tool') {
+bubble.style.display = '';
+const d = document.createElement('div');
+d.className = 'tool-call';
+const fn = document.createElement('span');
+fn.className = 'fn';
+fn.textContent = ev.name || 'unknown';
+d.appendChild(fn);
+if (ev.result) {
+const r = document.createElement('div');
+r.className = 'result';
+r.textContent = String(ev.result);
+d.appendChild(r);
+}
+bubble.appendChild(d);
+segment = document.createElement('span');
+bubble.appendChild(segment);
+scrollDown();
+} else if (ev.type === 'done') {
+if (!gotToken && ev.content) { segment.textContent = ev.content; bubble.style.display = ''; }
+} else if (ev.type === 'error') {
+addMsg('error', ev.error || 'Unknown error');
+}
+}
+
+try {
+const resp = await fetch('/api/chat', {
+method: 'POST',
+headers: {'Content-Type': 'application/json'},
+body: JSON.stringify({message: text, model: selectedModel})
+});
+if (!resp.ok || !resp.body) {
+let msg = 'HTTP ' + resp.status;
+try { const j = await resp.json(); if (j.error) msg = j.error; } catch (e) {}
+addMsg('error', msg);
+} else {
+const reader = resp.body.getReader();
+const decoder = new TextDecoder();
+let buffer = '';
+while (true) {
+const {done, value} = await reader.read();
+if (done) break;
+buffer += decoder.decode(value, {stream: true});
+let nl;
+while ((nl = buffer.indexOf('\n')) >= 0) {
+const line = buffer.slice(0, nl).trim();
+buffer = buffer.slice(nl + 1);
+if (line) { try { handleEvent(JSON.parse(line)); } catch (e) {} }
+}
+}
+buffer += decoder.decode();
+if (buffer.trim()) { try { handleEvent(JSON.parse(buffer.trim())); } catch (e) {} }
+}
+} catch (e) {
+addMsg('error', 'Connection error: ' + e.message);
+}
+document.getElementById('thinking').style.display = 'none';
+if (!bubble.textContent.trim()) bubble.remove();
 input.disabled = false;
 btn.disabled = false;
 input.focus();
-
-if (r.error) { addMsg('error', r.error); return; }
-
-let html = '';
-if (r.content) html = esc(r.content);
-if (r.tool_calls && r.tool_calls.length) {
-html += '<div style="margin-top:6px;">';
-r.tool_calls.forEach(tc => {
-const fn = tc.function || {};
-html += '<div class="tool-call"><span class="fn">' + esc(fn.name || 'unknown') + '</span>(' + esc(fn.arguments || '{}') + ')';
-if (tc.result) html += '<div class="result">' + esc(String(tc.result)) + '</div>';
-html += '</div>';
-});
-html += '</div>';
-}
-addMsg('assistant', html);
+scrollDown();
 }
 
 async function init() {
@@ -3117,6 +3176,17 @@ class ChatHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _start_ndjson(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+    def _write_event(self, event):
+        self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.wfile.flush()
 
     def _read_body(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -3166,11 +3236,15 @@ class ChatHandler(BaseHTTPRequestHandler):
             msgs = maybe_compact(msgs, model_name)
             msgs.append({"role": "user", "content": message})
 
+            self._start_ndjson()
             try:
                 msg = chat(
                     model_name, msgs,
                     use_tools=needs_tools(message),
                     stream_to_stdout=False,
+                    on_token=lambda delta: self._write_event(
+                        {"type": "token", "content": delta}
+                    ),
                 )
                 content = msg.get("content", "")
                 tool_calls_raw = msg.get("tool_calls", [])
@@ -3192,16 +3266,31 @@ class ChatHandler(BaseHTTPRequestHandler):
                                 targs = {}
                         tresult = exec_tool(tname, targs)
                         tool_results.append({"name": tname, "result": tresult[:1000]})
+                        self._write_event(
+                            {"type": "tool", "name": tname, "result": tresult[:1000]}
+                        )
                         msgs.append({"role": "tool", "content": tresult})
-                    msg = chat(model_name, msgs, use_tools=True, stream_to_stdout=False)
+                    msg = chat(
+                        model_name, msgs, use_tools=True, stream_to_stdout=False,
+                        on_token=lambda delta: self._write_event(
+                            {"type": "token", "content": delta}
+                        ),
+                    )
                     content = msg.get("content", "")
                     tool_calls_raw = msg.get("tool_calls", [])
 
                 msgs.append({"role": "assistant", "content": content})
                 save_session(msgs)
-                self._write_json(200, {"content": content, "tool_calls": tool_results})
+                self._write_event(
+                    {"type": "done", "content": content, "tool_calls": tool_results}
+                )
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # browser went away mid-stream; nothing left to send to
             except Exception as e:
-                self._write_json(500, {"error": str(e)})
+                try:
+                    self._write_event({"type": "error", "error": str(e)})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
         elif self.path == "/api/clear":
             save_session([], summary="")
             self._write_json(200, {"status": "cleared"})

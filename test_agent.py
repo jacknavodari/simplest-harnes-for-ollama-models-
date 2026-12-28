@@ -90,3 +90,78 @@ class TestExecTool(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWebStreaming(unittest.TestCase):
+    def test_chat_calls_on_token_per_delta(self):
+        import io
+        import json as _json
+
+        lines = b"".join(
+            (_json.dumps(c) + "\n").encode()
+            for c in [
+                {"message": {"content": "Hel"}},
+                {"message": {"content": "lo"}},
+                {"message": {"content": ""}, "done": True, "eval_count": 2},
+            ]
+        )
+        original = agent.urllib.request.urlopen
+        agent.urllib.request.urlopen = lambda req, timeout=None: io.BytesIO(lines)
+        try:
+            seen = []
+            result = agent.chat(
+                "fake", [{"role": "user", "content": "hi"}],
+                use_tools=False, stream_to_stdout=False, on_token=seen.append,
+            )
+        finally:
+            agent.urllib.request.urlopen = original
+        self.assertEqual(seen, ["Hel", "lo"])
+        self.assertEqual(result["content"], "Hello")
+
+    def test_web_chat_streams_ndjson_events(self):
+        import json as _json
+        import threading
+        import urllib.request
+        from http.server import HTTPServer
+
+        original_chat = agent.chat
+        original_model = agent.selected_model_name
+
+        def fake_chat(model, messages, **kwargs):
+            kwargs["on_token"]("Hel")
+            kwargs["on_token"]("lo")
+            return {"role": "assistant", "content": "Hello"}
+
+        agent.chat = fake_chat
+        agent.selected_model_name = "fake"
+        agent.save_session([], summary="")
+        server = HTTPServer(("127.0.0.1", 0), agent.ChatHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_address[1]}/api/chat",
+                data=_json.dumps({"message": "hi", "model": "fake"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                self.assertIn("application/x-ndjson", resp.headers["Content-Type"])
+                events = [_json.loads(line) for line in resp if line.strip()]
+        finally:
+            server.shutdown()
+            server.server_close()
+            agent.chat = original_chat
+            agent.selected_model_name = original_model
+        self.assertEqual(
+            events,
+            [
+                {"type": "token", "content": "Hel"},
+                {"type": "token", "content": "lo"},
+                {"type": "done", "content": "Hello", "tool_calls": []},
+            ],
+        )
+
+    def test_web_ui_reads_stream(self):
+        self.assertIn("getReader()", agent.WEB_HTML)
+        self.assertIn("ev.type === 'token'", agent.WEB_HTML)
