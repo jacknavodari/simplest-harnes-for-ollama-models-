@@ -488,6 +488,11 @@ def facts_context(limit=30):
 def system_with_memory(system_prompt):
     """System prompt + long-term facts + summary of older conversation."""
     out = str(system_prompt or "") + facts_context()
+    out += (f"\n\nWorking folder: {os.getcwd()}\n"
+            "Create and edit files HERE, in the working folder, using "
+            "relative paths. Do NOT create a new subfolder for the app "
+            "unless the user explicitly asks for one. If the user names "
+            "a different folder, use that exact folder.")
     summary = load_summary()
     if summary:
         out += "\n\nSummary of earlier conversation:\n" + summary
@@ -3271,6 +3276,8 @@ def main():
         print(bar)
         print(f"{_c('Model:', ANSI_BOLD, ANSI_GREEN)} {_c(model_name, ANSI_CYAN, ANSI_BOLD)}"
               f"   {_c('Mode:', ANSI_BOLD, ANSI_GREEN)} {_c(PERMISSION_MODE, ANSI_YELLOW, ANSI_BOLD)}")
+        print(f"{_c('Folder:', ANSI_BOLD, ANSI_GREEN)} {_c(os.getcwd(), ANSI_CYAN)}"
+              + _c("  (cd <folder> switches project)", ANSI_DIM))
         print(f"{_c('Instructions:', ANSI_BOLD, ANSI_GREEN)} {instructions_file}")
         print(f"{_c('Tools:', ANSI_BOLD, ANSI_GREEN)} {len(TOOL_REGISTRY)} available "
               + _c("(relevant ones sent per turn)", ANSI_DIM))
@@ -3330,6 +3337,38 @@ def main():
             save_session(messages, summary="")
             _PLANNED_FILES.clear()
             print("Conversation cleared.\n")
+            continue
+
+        if lower == "pwd":
+            print(f"Working folder: {os.getcwd()}\n")
+            continue
+
+        if lower == "cd" or lower.startswith("cd "):
+            target = user_input[2:].strip().strip('"').strip("'")
+            if not target:
+                print(f"Working folder: {os.getcwd()}")
+                print("Usage: cd <folder>  (switch project folder)\n")
+                continue
+            dest = os.path.abspath(os.path.expanduser(target))
+            if not os.path.isdir(dest):
+                print(f"Error: folder not found: {dest}\n")
+                continue
+            save_session(messages)
+            os.chdir(dest)
+            # State follows the project, unless env overrides pin it.
+            globals()["SESSION_FILE"] = os.environ.get(
+                "AGENT_SESSION_FILE", os.path.join(_state_dir(), "session.json"))
+            globals()["MEMORY_FILE"] = os.environ.get(
+                "AGENT_MEMORY_FILE", os.path.join(_state_dir(), "memory.json"))
+            globals()["LOG_FILE"] = os.environ.get(
+                "AGENT_LOG_FILE", os.path.join(_state_dir(), "agent.log.jsonl"))
+            _PLANNED_FILES.clear()
+            system_prompt = load_instructions(instructions_file)
+            messages = [{"role": "system",
+                         "content": system_with_memory(system_prompt)}] + load_session()
+            print(_c(f"Working folder: {os.getcwd()}", ANSI_CYAN, ANSI_BOLD))
+            print(f"Session: {SESSION_FILE} "
+                  f"({len(messages) - 1} message(s) restored)\n")
             continue
 
         if lower == "doctor":
