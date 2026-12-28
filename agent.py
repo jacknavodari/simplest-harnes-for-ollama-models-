@@ -42,7 +42,7 @@ import urllib.error
 import urllib.request
 import zipfile
 import re
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
@@ -2751,7 +2751,9 @@ def main():
     instructions_file = sys.argv[2] if len(sys.argv) > 2 else "AGENT.md"
     selected_model_name = model_name
     if _web_mode:
-        start_web_server()
+        # Block: returning here would exit the process and kill the
+        # daemon server thread immediately.
+        start_web_server(block=True)
         return
 
     try:
@@ -3197,11 +3199,13 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 .msg.system { background: #1a1a2e; align-self: center; color: #666; font-size: 12px; border: 1px solid #333; }
 .msg.error { background: #3a1a1a; align-self: center; color: #e94560; font-size: 13px; }
 #input-area { padding: 12px 16px; border-top: 1px solid #0f3460; display: flex; gap: 8px; }
-#input { flex: 1; padding: 10px 14px; background: #0f3460; border: 1px solid #1a1a2e; color: #e0e0e0; border-radius: 8px; font-size: 14px; outline: none; }
+#input { flex: 1; resize: none; font-family: inherit; max-height: 120px; padding: 10px 14px; background: #0f3460; border: 1px solid #1a1a2e; color: #e0e0e0; border-radius: 8px; font-size: 14px; outline: none; }
 #input:focus { border-color: #e94560; }
 #send { padding: 10px 20px; background: #e94560; color: white; border: none; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 600; }
 #send:hover { background: #c73650; }
 #send:disabled { background: #555; cursor: not-allowed; }
+#stop { padding: 10px 16px; background: #333; color: #e94560; border: 1px solid #e94560; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 600; }
+@media (max-width: 700px) { #sidebar { display: none; } .msg { max-width: 95%; } }
 #thinking { padding: 8px 16px; color: #888; font-size: 13px; display: none; }
 .tool-call { background: #0a0a1a; padding: 8px 12px; border-radius: 8px; margin: 4px 0; font-size: 12px; border-left: 3px solid #e94560; }
 .tool-call .fn { color: #e94560; font-weight: 600; }
@@ -3234,13 +3238,11 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 </div>
 </div>
 <div id="chat">
-<div id="toolbar">
-<button id="btnWebMode" onclick="toggleWebMode()">Web Mode</button>
-</div>
 <div id="messages"></div>
 <div id="thinking">Thinking...</div>
 <div id="input-area">
-<input id="input" type="text" placeholder="Type a message..." disabled onkeydown="if(event.key==='Enter')send()">
+<textarea id="input" rows="1" placeholder="Type a message... (Enter to send, Shift+Enter for a new line)" disabled></textarea>
+<button id="stop" onclick="stopAgent()" style="display:none">Stop (Esc+X)</button>
 <button id="send" onclick="send()" disabled>Send</button>
 </div>
 </div>
@@ -3255,25 +3257,30 @@ function addMsg(role, text) {
 const m = document.getElementById('messages');
 const d = document.createElement('div');
 d.className = 'msg ' + role;
-if (role === 'assistant') {
-d.innerHTML = text;
-} else {
 d.textContent = text;
-}
 m.appendChild(d);
 m.scrollTop = m.scrollHeight;
 return d;
 }
 
-async function api(endpoint, body) {
+async function api(endpoint) {
+try {
+const r = await fetch(endpoint);
+return await r.json();
+} catch(e) {
+return {error: e.message};
+}
+}
+async function apiPost(endpoint, body) {
 try {
 const r = await fetch(endpoint, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body || {})});
 return await r.json();
 } catch(e) {
-addMsg('error', 'Connection error: ' + e.message);
 return {error: e.message};
 }
 }
+let generating = false;
+let stickToBottom = true;
 
 async function loadModels() {
 const r = await api('/api/models');
@@ -3289,8 +3296,13 @@ if (m.vision) opt.textContent += ' [VISION]';
 sel.appendChild(opt);
 });
 if (models.length) {
-sel.selectedIndex = 0;
-selectedModel = models[0].full;
+const idx = models.findIndex(m => m.full === r.selected);
+sel.selectedIndex = idx >= 0 ? idx : 0;
+selectedModel = models[sel.selectedIndex].full;
+document.getElementById('status').textContent = 'Connected (' + models.length + ' models)';
+} else {
+selectedModel = null;
+document.getElementById('status').textContent = 'No models found -- is Ollama running?';
 }
 }
 
@@ -3302,25 +3314,50 @@ el.innerHTML = tools.map(t => '<div>' + esc(t.name) + '</div>').join('');
 }
 
 async function reload() {
-await api('/api/reload');
-addMsg('system', 'Agent reloaded.');
+const r = await apiPost('/api/reload', {});
+if (r.error) { addMsg('error', r.error); return; }
+await loadModels();
+await loadTools();
+addMsg('system', 'Agent reloaded (' + (r.tools || '?') + ' tools).');
+}
+async function loadHistory() {
+const r = await api('/api/history');
+(r.messages || []).forEach(m => {
+if (m.role === 'user' || m.role === 'assistant') addMsg(m.role, m.content);
+});
+}
+async function stopAgent() {
+if (!generating) return;
+await apiPost('/api/stop', {});
 }
 
 async function clearChat() {
+const r = await apiPost('/api/clear', {});
+if (r.error) { addMsg('error', r.error); return; }
 document.getElementById('messages').innerHTML = '';
-await api('/api/clear', {});
 }
 
 async function send() {
+if (generating) return;
 const input = document.getElementById('input');
 const btn = document.getElementById('send');
+const stopBtn = document.getElementById('stop');
 const text = input.value.trim();
 if (!text) return;
 input.value = '';
-input.disabled = true;
+generating = true;
 btn.disabled = true;
+stopBtn.style.display = '';
+// Input stays enabled so the next message can be typed while waiting.
 addMsg('user', text);
-document.getElementById('thinking').style.display = 'block';
+stickToBottom = true;
+const thinkingEl = document.getElementById('thinking');
+const thinkStart = Date.now();
+thinkingEl.textContent = 'Thinking... 0s (Esc+X to stop)';
+thinkingEl.style.display = 'block';
+const thinkTimer = setInterval(() => {
+thinkingEl.textContent = 'Thinking... ' + Math.floor((Date.now() - thinkStart) / 1000) + 's (Esc+X to stop)';
+}, 1000);
 
 const bubble = addMsg('assistant', '');
 bubble.style.display = 'none';
@@ -3328,7 +3365,7 @@ let segment = document.createElement('span');
 bubble.appendChild(segment);
 let gotToken = false;
 const messagesEl = document.getElementById('messages');
-function scrollDown() { messagesEl.scrollTop = messagesEl.scrollHeight; }
+function scrollDown() { if (stickToBottom) messagesEl.scrollTop = messagesEl.scrollHeight; }
 function handleEvent(ev) {
 if (ev.type === 'token') {
 document.getElementById('thinking').style.display = 'none';
@@ -3356,6 +3393,8 @@ bubble.appendChild(segment);
 scrollDown();
 } else if (ev.type === 'done') {
 if (!gotToken && ev.content) { segment.textContent = ev.content; bubble.style.display = ''; }
+} else if (ev.type === 'stopped') {
+addMsg('system', 'Stopped.');
 } else if (ev.type === 'error') {
 addMsg('error', ev.error || 'Unknown error');
 }
@@ -3392,25 +3431,52 @@ if (buffer.trim()) { try { handleEvent(JSON.parse(buffer.trim())); } catch (e) {
 } catch (e) {
 addMsg('error', 'Connection error: ' + e.message);
 }
+clearInterval(thinkTimer);
 document.getElementById('thinking').style.display = 'none';
 if (!bubble.textContent.trim()) bubble.remove();
-input.disabled = false;
+generating = false;
 btn.disabled = false;
+stopBtn.style.display = 'none';
 input.focus();
 scrollDown();
 }
 
 async function init() {
+const messagesEl = document.getElementById('messages');
+messagesEl.addEventListener('scroll', () => {
+stickToBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
+});
+const input = document.getElementById('input');
+input.addEventListener('keydown', (e) => {
+if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+let escAt = 0;
+document.addEventListener('keydown', (e) => {
+if (e.key === 'Escape') { escAt = Date.now(); return; }
+if (generating && (e.key === 'x' || e.key === 'X') && Date.now() - escAt < 600) {
+e.preventDefault();
+stopAgent();
+}
+escAt = 0;
+});
+document.getElementById('modelSelect').addEventListener('change', (e) => {
+const m = models[Number(e.target.value)];
+if (m) selectedModel = m.full;
+});
 await loadModels();
 await loadTools();
-document.getElementById('input').disabled = false;
+await loadHistory();
+input.disabled = false;
 document.getElementById('send').disabled = false;
-document.getElementById('input').focus();
+input.focus();
+setInterval(async () => {
+if (generating) return;
+const d = await api('/api/status');
+if (d.error) {
+document.getElementById('status').textContent = 'Disconnected';
+} else if (models.length) {
 document.getElementById('status').textContent = 'Connected (' + models.length + ' models)';
-setInterval(() => {
-fetch('/api/status').then(r => r.json()).then(d => {
-document.getElementById('status').textContent = d.status || 'OK';
-}).catch(() => {});
+}
 }, 15000);
 }
 init();
@@ -3441,8 +3507,17 @@ class ChatHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _read_body(self):
-        length = int(self.headers.get("Content-Length", 0))
-        return json.loads(self.rfile.read(length)) if length else {}
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            length = 0
+        if not length:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(length))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
     def log_message(self, format, *args):
         pass  # silence HTTP logs
@@ -3459,15 +3534,61 @@ class ChatHandler(BaseHTTPRequestHandler):
             tool_list = [{"name": n, "description": t["description"], "params": t["params"]} for n, t in TOOL_REGISTRY.items()]
             self._write_json(200, {"tools": tool_list})
         elif self.path == "/api/models":
-            self._write_json(200, {"models": list_all_models()})
+            self._write_json(200, {
+                "models": list_all_models(),
+                "selected": selected_model_name,
+            })
+        elif self.path == "/api/history":
+            self._write_json(200, {"messages": load_session()})
         elif self.path == "/api/status":
-            self._write_json(200, {"status": "running"})
+            self._write_json(200, {
+                "status": "busy" if _CHAT_LOCK.locked() else "running",
+                "busy": _CHAT_LOCK.locked(),
+                "model": selected_model_name,
+            })
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._write_json(404, {"error": "Not found"})
 
     def do_POST(self):
-        if self.path == "/api/chat":
+        global TOOLS
+        if self.path == "/api/stop":
+            if _CHAT_LOCK.locked():
+                _request_interrupt()
+                self._write_json(200, {"status": "stopping"})
+            else:
+                self._write_json(200, {"status": "idle"})
+        elif self.path == "/api/chat":
+            if not _CHAT_LOCK.acquire(blocking=False):
+                self._write_json(409, {"error": "Agent is busy -- stop it first (Esc+X)."})
+                return
+            try:
+                self._handle_chat()
+            finally:
+                _INTERRUPT.clear()
+                _CHAT_LOCK.release()
+        elif self.path == "/api/clear":
+            if _CHAT_LOCK.locked():
+                self._write_json(409, {"error": "Agent is busy -- stop it first (Esc+X)."})
+                return
+            save_session([], summary="")
+            self._write_json(200, {"status": "cleared"})
+        elif self.path == "/api/reload":
+            if _CHAT_LOCK.locked():
+                self._write_json(409, {"error": "Agent is busy -- stop it first (Esc+X)."})
+                return
+            try:
+                load_instructions(instructions_file)
+            except FileNotFoundError:
+                self._write_json(404, {"error": f"{instructions_file} not found"})
+                return
+            load_plugins()
+            TOOLS = build_tool_schemas()
+            self._write_json(200, {"status": "reloaded", "tools": len(TOOL_REGISTRY)})
+        else:
+            self._write_json(404, {"error": "Not found"})
+
+    def _handle_chat(self):
+        if True:
             body = self._read_body()
             message = body.get("message", "")
             model_name = body.get("model") or selected_model_name
@@ -3482,14 +3603,13 @@ class ChatHandler(BaseHTTPRequestHandler):
                 system_prompt = "You are a helpful assistant."
 
             # Persistent web history: follow-ups work and survive restarts.
-            history = load_session()
             msgs = [{"role": "system", "content": system_with_memory(system_prompt)}]
-            msgs.extend(history)
-            msgs = maybe_compact(msgs, model_name)
+            msgs.extend(load_session())
             msgs.append({"role": "user", "content": message})
-
+            _INTERRUPT.clear()
             self._start_ndjson()
             try:
+                msgs = maybe_compact(msgs, model_name)
                 msg = chat(
                     model_name, msgs,
                     use_tools=needs_tools(message),
@@ -3503,7 +3623,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 tool_results = []
 
                 iters = 0
-                while tool_calls_raw and iters < 10:
+                while tool_calls_raw and iters < 40:
                     iters += 1
                     # Assistant tool-call message must come BEFORE tool results.
                     msgs.append({"role": "assistant", "content": content, "tool_calls": tool_calls_raw})
@@ -3516,11 +3636,19 @@ class ChatHandler(BaseHTTPRequestHandler):
                                 targs = json.loads(targs)
                             except (json.JSONDecodeError, TypeError):
                                 targs = {}
+                        if _INTERRUPT.is_set():
+                            raise AgentInterrupted(content)
                         tresult = exec_tool(tname, targs)
+                        if not isinstance(tresult, str):
+                            tresult = str(tresult)
                         tool_results.append({"name": tname, "result": tresult[:1000]})
                         self._write_event(
                             {"type": "tool", "name": tname, "result": tresult[:1000]}
                         )
+                        # Cap what goes back to the model, like the CLI does,
+                        # so one huge tool result cannot blow the context.
+                        if len(tresult) > 8000:
+                            tresult = tresult[:8000] + "\n...(truncated at 8,000 chars)"
                         msgs.append({"role": "tool", "content": tresult})
                     msg = chat(
                         model_name, msgs, use_tools=True, stream_to_stdout=False,
@@ -3536,48 +3664,60 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self._write_event(
                     {"type": "done", "content": content, "tool_calls": tool_results}
                 )
+            except AgentInterrupted as exc:
+                if exc.partial:
+                    msgs.append({"role": "assistant",
+                                 "content": exc.partial + "\n[stopped by user]"})
+                save_session(msgs)
+                try:
+                    self._write_event({"type": "stopped", "content": exc.partial})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             except (BrokenPipeError, ConnectionResetError):
+                save_session(msgs)
                 pass  # browser went away mid-stream; nothing left to send to
             except Exception as e:
                 try:
                     self._write_event({"type": "error", "error": str(e)})
                 except (BrokenPipeError, ConnectionResetError):
                     pass
-        elif self.path == "/api/clear":
-            save_session([], summary="")
-            self._write_json(200, {"status": "cleared"})
-        elif self.path == "/api/reload":
-            try:
-                system_prompt = load_instructions(instructions_file)
-                self._write_json(200, {"status": "reloaded"})
-            except FileNotFoundError:
-                self._write_json(404, {"error": f"{instructions_file} not found"})
-        else:
-            self._write_json(404, {"error": "Not found"})
-
     def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        # Same-origin UI only; no CORS wildcard on an agent that runs tools.
+        self.send_response(204)
         self.end_headers()
 
 
 _web_server = None
 _web_thread = None
+_CHAT_LOCK = threading.Lock()  # one web generation at a time
 selected_model_name = None
 instructions_file = "AGENT.md"
 
 
-def start_web_server(port=None):
+def start_web_server(port=None, block=False):
     global _web_server, _web_thread, selected_model_name, instructions_file
     port = port or WEB_PORT
-    server = HTTPServer(("0.0.0.0", port), ChatHandler)
-    t = threading.Thread(target=server.serve_forever, daemon=True)
-    t.start()
+    # Localhost only by default: the web UI can run tools/commands, so it
+    # must not be reachable from the LAN unless explicitly opted in with
+    # AGENT_WEB_HOST=0.0.0.0. Threading so status/stop/clear stay
+    # responsive while a generation is streaming.
+    host = os.environ.get("AGENT_WEB_HOST", "127.0.0.1")
+    server = ThreadingHTTPServer((host, port), ChatHandler)
     _web_server = server
-    _web_thread = t
-    print(f"Web UI: http://localhost:{port}")
+    print(f"Web UI: http://{host}:{server.server_address[1]}")
+    if block:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nWeb UI stopped.")
+        finally:
+            server.server_close()
+            _web_server = None
+    else:
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        _web_thread = t
+    return server
 
 
 def stop_web_server():

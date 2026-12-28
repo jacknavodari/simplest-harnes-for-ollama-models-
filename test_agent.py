@@ -317,3 +317,110 @@ class TestEscX(unittest.TestCase):
             self.assertLess(_time.monotonic() - t0, 10)
         finally:
             del os.environ["AGENT_COMMAND_TIMEOUT"]
+
+
+class TestWebAudit(unittest.TestCase):
+    def _server(self):
+        import threading
+        from http.server import ThreadingHTTPServer
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), agent.ChatHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_models_tools_history_status_endpoints(self):
+        import json as _json
+        import urllib.request
+
+        agent.save_session(
+            [{"role": "user", "content": "hello"},
+             {"role": "assistant", "content": "hi there"}],
+            summary="",
+        )
+        server, base = self._server()
+        try:
+            for path, key in [("/api/models", "models"), ("/api/tools", "tools"),
+                              ("/api/history", "messages"), ("/api/status", "status")]:
+                with urllib.request.urlopen(base + path, timeout=5) as resp:
+                    data = _json.loads(resp.read())
+                self.assertIn(key, data, path)
+            with urllib.request.urlopen(base + "/api/history", timeout=5) as resp:
+                history = _json.loads(resp.read())["messages"]
+            self.assertEqual([m["content"] for m in history], ["hello", "hi there"])
+        finally:
+            server.shutdown(); server.server_close()
+
+    def test_stop_interrupts_web_chat_and_saves_partial(self):
+        import json as _json
+        import threading
+        import time as _time
+        import urllib.request
+
+        original_chat = agent.chat
+
+        def slow_chat(model, messages, **kwargs):
+            kwargs["on_token"]("partial")
+            # Wait until /api/stop sets the interrupt flag.
+            for _ in range(100):
+                if agent._INTERRUPT.is_set():
+                    raise agent.AgentInterrupted("partial")
+                _time.sleep(0.05)
+            return {"role": "assistant", "content": "too late"}
+
+        agent.chat = slow_chat
+        agent.save_session([], summary="")
+        server, base = self._server()
+        result = {}
+
+        def do_chat():
+            req = urllib.request.Request(
+                base + "/api/chat",
+                data=_json.dumps({"message": "hi", "model": "fake"}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                result["events"] = [_json.loads(l) for l in resp if l.strip()]
+
+        thread = threading.Thread(target=do_chat)
+        try:
+            thread.start()
+            _time.sleep(0.5)
+            # Second chat while busy -> 409, status still responsive.
+            req = urllib.request.Request(
+                base + "/api/chat",
+                data=_json.dumps({"message": "again"}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                urllib.request.urlopen(req, timeout=5)
+                self.fail("expected 409 while busy")
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 409)
+            req = urllib.request.Request(
+                base + "/api/stop", data=b"{}",
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(_json.loads(resp.read())["status"], "stopping")
+            thread.join(timeout=10)
+        finally:
+            server.shutdown(); server.server_close()
+            agent.chat = original_chat
+            agent._INTERRUPT.clear()
+        types = [e["type"] for e in result["events"]]
+        self.assertIn("stopped", types)
+        saved = agent.load_session()
+        self.assertTrue(any("partial" in m["content"] for m in saved))
+
+    def test_web_ui_wiring(self):
+        html = agent.WEB_HTML
+        self.assertNotIn("toggleWebMode", html)          # dead button removed
+        self.assertIn("api('/api/models')", html)        # GET, not POST
+        self.assertIn("loadHistory", html)               # history on refresh
+        self.assertIn("stopAgent", html)                 # stop button + Esc+X
+        self.assertIn("modelSelect", html)
+        self.assertIn("addEventListener('change'", html)  # model picker works
+
+    def test_web_server_binds_localhost(self):
+        server = agent.start_web_server(port=0)
+        try:
+            self.assertEqual(server.server_address[0], "127.0.0.1")
+        finally:
+            agent.stop_web_server()

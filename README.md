@@ -281,11 +281,16 @@ Start the web interface:
 python agent.py --web
 ```
 
-Opens at `http://localhost:8123` with:
-- Model selector
-- Tool list
+Opens at `http://127.0.0.1:8123` with:
+- Model selector (actually switches models) and tool list
 - Full chat interface with token-by-token streaming (tool results appear live too)
+- Conversation history restored on refresh, same session as the CLI
+- Stop button and **Esc then X** to stop a generation mid-answer
 - Same tool registry and chat engine as CLI
+
+The server binds to localhost only, because the UI can run tools and
+commands. Set `AGENT_WEB_HOST=0.0.0.0` only if you deliberately want it
+reachable from your LAN.
 
 ## Model Support
 
