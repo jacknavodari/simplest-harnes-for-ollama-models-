@@ -359,3 +359,10 @@ RAM, the effective `num_ctx`, a suggested size for your machine, and how
 many tokens the tool schemas cost. Set `AGENT_NUM_CTX=auto` to size the
 window automatically (8K under 16 GB RAM, 16K at 16 GB, 32K at 32 GB, 64K
 at 64 GB+, always capped by the model's own context), or a number to pin it.
+
+
+## Releases
+
+Current version: **1.3.0** (see `CHANGELOG.md`). To cut a release, bump
+`VERSION`, add a changelog section, and push to `main` — the Release
+workflow creates the tag and GitHub release automatically.

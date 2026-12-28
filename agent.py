@@ -45,6 +45,8 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
+__version__ = "1.3.0"
+
 OLLAMA_URL = "http://localhost:11434/api/chat"
 OLLAMA_MODELS_URL = "http://localhost:11434/api/tags"
 OLLAMA_EMBED_URL = "http://localhost:11434/api/embed"
