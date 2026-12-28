@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.6 — 2026-12-28
+
+- The model now knows Blood support exists (system prompt note), so
+  "can you use blood?" gets the programming-language answer.
+- Tool calls with missing required arguments return a clear
+  "needs argument(s): X" error instead of a raw KeyError.
+
 ## 1.5.5 — 2026-12-28
 
 - **Context overflow fixed**: default num_ctx is now `auto` (sized by

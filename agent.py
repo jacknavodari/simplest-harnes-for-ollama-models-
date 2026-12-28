@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.5.5"
+__version__ = "1.5.6"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -533,7 +533,11 @@ def system_with_memory(system_prompt):
             "create_file with only the skeleton (head, styles, empty "
             "body, closing tags), then add ONE section per tool call "
             "with insert_before (e.g. before </body>) or append_file. "
-            "Never try to write a whole app in one call, and never stop "
+            "\nBlood language support is built in: blood_guide (read "
+            "BEFORE writing Blood code), blood_check (fast compiler "
+            "check after edits), blood-app template. If the user says "
+            "'blood' about programming, that is what they mean."
+            "\nNever try to write a whole app in one call, and never stop "
             "between steps - keep adding sections in the same turn "
             "until the app is complete and runs.")
     summary = load_summary()
@@ -1300,6 +1304,11 @@ def exec_tool(name, args):
     if blocked:
         log_event("tool_denied", tool=name, mode=PERMISSION_MODE)
         return blocked
+    missing = [r for r in entry.get("required", [])
+               if not (args or {}).get(r) and (args or {}).get(r) != 0]
+    if missing:
+        return (f"Error: {name} needs argument(s): {', '.join(missing)}. "
+                f"Call it again with them filled in.")
     # Destructive shell commands need a human yes, even though delete_file
     # and delete_directory already ask inside their own implementations.
     if name == "run_command":
