@@ -163,6 +163,7 @@ class KeyWatcher:
         self.on_stop = on_stop
         self.detector = EscXDetector()
         self.buffer = []
+        self.queued = []  # full prompts typed + Enter during a turn
         self._stop = threading.Event()
         self._paused = threading.Event()
         self._thread = None
@@ -174,7 +175,13 @@ class KeyWatcher:
         if self.detector.feed(key):
             self.on_stop()
             return True
-        if key in ("\x08", "\x7f"):  # backspace
+        if key in ("\r", "\n"):  # Enter: queue this prompt, run it next
+            line = "".join(self.buffer).strip()
+            self.buffer = []
+            if line:
+                self.queued.append(line)
+                print(f"\n[queued: {line[:60]}]", file=sys.stderr, flush=True)
+        elif key in ("\x08", "\x7f"):  # backspace
             if self.buffer:
                 self.buffer.pop()
         elif len(key) == 1 and key >= " ":
@@ -3439,15 +3446,21 @@ def main():
               f"(type 'clear' for a fresh chat)\n")
     pending_images = []
     pending_typeahead = ""
+    queued_prompts = []
 
     while True:
         try:
-            if _colors_enabled():
-                user_input = input(f"{ANSI_BOLD}{ANSI_GREEN}You>{ANSI_RESET} {pending_typeahead}")
+            if queued_prompts:
+                user_input = queued_prompts.pop(0)
+                print(f"{_c('You>', ANSI_BOLD, ANSI_GREEN)} {user_input} "
+                      + _c("(queued)", ANSI_DIM))
             else:
-                user_input = input(f"You: {pending_typeahead}")
-            user_input = (pending_typeahead + user_input).strip()
-            pending_typeahead = ""
+                if _colors_enabled():
+                    user_input = input(f"{ANSI_BOLD}{ANSI_GREEN}You>{ANSI_RESET} {pending_typeahead}")
+                else:
+                    user_input = input(f"You: {pending_typeahead}")
+                user_input = (pending_typeahead + user_input).strip()
+                pending_typeahead = ""
         except (EOFError, KeyboardInterrupt):
             if _colors_enabled():
                 print(f"\n{ANSI_CYAN}Bye!{ANSI_RESET}")
@@ -3897,6 +3910,7 @@ def main():
             save_session(messages)
         finally:
             pending_typeahead = watcher.stop()
+            queued_prompts.extend(getattr(watcher, "queued", []))
             _ACTIVE_WATCHER = None
             _INTERRUPT.clear()
 
@@ -4016,6 +4030,7 @@ return {error: e.message};
 }
 }
 let generating = false;
+let promptQueue = [];
 let stickToBottom = true;
 
 async function loadModels() {
@@ -4086,15 +4101,24 @@ document.getElementById('messages').innerHTML = '';
 }
 
 async function send() {
-if (generating) return;
 const input = document.getElementById('input');
+if (generating) {
+const queuedText = input.value.trim();
+if (queuedText) {
+promptQueue.push(queuedText);
+input.value = '';
+addMsg('system', 'Queued (' + promptQueue.length + '): ' + queuedText);
+}
+return;
+}
 const btn = document.getElementById('send');
 const stopBtn = document.getElementById('stop');
 const text = input.value.trim();
 if (!text) return;
 input.value = '';
 generating = true;
-btn.disabled = true;
+btn.disabled = false;
+btn.textContent = 'Queue';
 stopBtn.style.display = '';
 // Input stays enabled so the next message can be typed while waiting.
 addMsg('user', text);
@@ -4186,6 +4210,13 @@ document.getElementById('thinking').style.display = 'none';
 if (!bubble.textContent.trim()) bubble.remove();
 generating = false;
 btn.disabled = false;
+btn.textContent = 'Send';
+if (promptQueue.length) {
+const next = promptQueue.shift();
+document.getElementById('input').value = next;
+send();
+return;
+}
 stopBtn.style.display = 'none';
 input.focus();
 scrollDown();
