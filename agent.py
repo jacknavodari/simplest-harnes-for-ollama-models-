@@ -3102,6 +3102,22 @@ def main():
         model_info = find_model(model_name)
         if model_info is None:
             print(f"Note: '{model_name}' was not found in Ollama's model list — defaulting to text-only mode.\n")
+    elif _web_mode:
+        # Web mode must show its link immediately: no CLI model picker,
+        # and the server starts even if Ollama is down (the page itself
+        # warns and lists models once Ollama is up). Default to the
+        # first tools-capable model; the web picker can switch.
+        models = list_all_models()
+        chosen = next((m for m in models if m.get("tools") and not m.get("embedding")),
+                      models[0] if models else None)
+        if chosen:
+            model_name = chosen["full"]
+            model_info = chosen
+        else:
+            model_name = ""
+            model_info = None
+            print("Warning: no Ollama models found - is Ollama running? "
+                  "Starting the web UI anyway; start Ollama and refresh.")
     else:
         chosen = pick_model()
         model_name = chosen["full"]
@@ -4185,7 +4201,15 @@ def start_web_server(port=None, block=False):
     host = os.environ.get("AGENT_WEB_HOST", "127.0.0.1")
     server = ThreadingHTTPServer((host, port), ChatHandler)
     _web_server = server
-    print(f"Web UI: http://{host}:{server.server_address[1]}")
+    url = f"http://{host}:{server.server_address[1]}"
+    print(f"Web UI: {url}", flush=True)
+    print("Open that link in your browser. Ctrl+C here stops the server.", flush=True)
+    if block and os.environ.get("AGENT_WEB_NO_OPEN") != "1":
+        try:
+            import webbrowser
+            webbrowser.open(url)
+        except Exception:
+            pass
     if block:
         try:
             server.serve_forever()
