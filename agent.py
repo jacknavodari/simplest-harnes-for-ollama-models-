@@ -1098,8 +1098,19 @@ def run_verify(cwd=None):
         return False, f"Auto-verify timed out after {timeout}s: {cmd}"
     except Exception as e:
         return False, f"Auto-verify could not run ({cmd}): {e}"
+    # Full output to a log file next to the session, so failures can be
+    # inspected after the fact instead of scrolling away.
+    log_path = os.path.join(os.path.dirname(LOG_FILE) or ".", "last-verify.log")
+    try:
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(f"$ {cmd}\n(exit {proc.returncode})\n\n{out}")
+    except Exception:
+        log_path = ""
+    log_event("verify", ok=ok, cmd=cmd, log=log_path)
     tail = out.strip()[-2000:]
-    return ok, f"Auto-verify {'passed' if ok else 'FAILED'}: {cmd}\n{tail}"
+    where = f"\nFull log: {log_path}" if log_path else ""
+    return ok, f"Auto-verify {'passed' if ok else 'FAILED'}: {cmd}\n{tail}{where}"
 
 
 def exec_tool(name, args):
