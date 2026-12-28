@@ -1780,7 +1780,7 @@ def tool_list_directory(args):
     if not os.path.isdir(path):
         return f"Error: path is not a directory: {path}"
     entries = os.listdir(path)
-    lines = []
+    lines = [f"Directory: {os.path.abspath(path)}"]
     for e in sorted(entries):
         full = os.path.join(path, e)
         kind = "dir" if os.path.isdir(full) else "file"
@@ -3292,6 +3292,23 @@ def load_instructions(path):
         return f.read()
 
 
+def _apply_workdir(path):
+    """Switch the working folder and move session/memory/log/backups
+    with it. Returns the absolute folder, or None if it does not exist."""
+    dest = os.path.abspath(os.path.expanduser(str(path).strip().strip('"')))
+    if not os.path.isdir(dest):
+        return None
+    os.chdir(dest)
+    globals()["SESSION_FILE"] = os.environ.get(
+        "AGENT_SESSION_FILE", os.path.join(_state_dir(), "session.json"))
+    globals()["MEMORY_FILE"] = os.environ.get(
+        "AGENT_MEMORY_FILE", os.path.join(_state_dir(), "memory.json"))
+    globals()["LOG_FILE"] = os.environ.get(
+        "AGENT_LOG_FILE", os.path.join(_state_dir(), "agent.log.jsonl"))
+    globals()["BACKUP_DIR"] = os.path.join(os.getcwd(), "_agent_backups")
+    return dest
+
+
 def main():
     _PLANNED_FILES.clear()
     _READ_HISTORY.clear()
@@ -3315,6 +3332,27 @@ def main():
         elif a == "--web":
             _web_mode = True
     args = [a for a in args if a not in ("--color", "--no-color", "--web")]
+    # Working folder: `ohp --dir C:\path\to\app`, `ohp -C <folder>`, or
+    # simply `ohp C:\path\to\app` - a positional argument that is an
+    # existing folder is the project, NOT a model name.
+    _workdir = None
+    _rest = []
+    _i = 0
+    while _i < len(args):
+        if args[_i] in ("--dir", "-C") and _i + 1 < len(args):
+            _workdir = args[_i + 1]
+            _i += 2
+        elif _workdir is None and os.path.isdir(os.path.expanduser(args[_i])):
+            _workdir = args[_i]
+            _i += 1
+        else:
+            _rest.append(args[_i])
+            _i += 1
+    args = _rest
+    if _workdir is not None:
+        if _apply_workdir(_workdir) is None:
+            print(f"Error: folder not found: {_workdir}")
+            sys.exit(1)
     sys.argv = [sys.argv[0]] + args
     _ANSI_ENABLED = None
     if len(sys.argv) > 1:
@@ -3447,14 +3485,7 @@ def main():
                 print(f"Error: folder not found: {dest}\n")
                 continue
             save_session(messages)
-            os.chdir(dest)
-            # State follows the project, unless env overrides pin it.
-            globals()["SESSION_FILE"] = os.environ.get(
-                "AGENT_SESSION_FILE", os.path.join(_state_dir(), "session.json"))
-            globals()["MEMORY_FILE"] = os.environ.get(
-                "AGENT_MEMORY_FILE", os.path.join(_state_dir(), "memory.json"))
-            globals()["LOG_FILE"] = os.environ.get(
-                "AGENT_LOG_FILE", os.path.join(_state_dir(), "agent.log.jsonl"))
+            _apply_workdir(dest)
             _PLANNED_FILES.clear()
             system_prompt = load_instructions(instructions_file)
             messages = [{"role": "system",
