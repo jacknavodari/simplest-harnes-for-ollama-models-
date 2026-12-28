@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.4.0 — 2026-12-28
+
+94 tools, a global installer, and a CLI with color. 41 automated tests
+passing, every tool smoke-tested.
+
+### Install anywhere
+- **Global installer**: `irm .../install.ps1 | iex` on Windows,
+  `curl .../install.sh | bash` on Linux/macOS. Then `ohp` / `ohp --web`
+  works in any folder; each project keeps its own history, memory and
+  logs in `.ohp/`. Re-run the installer to update.
+
+### New tools (58 -> 94)
+- **python_exec**: persistent Python/IPython session, state survives
+  between calls, runaway code is killed without harming the harness.
+- **run_snippet_task**: builds a small module by tested increments -
+  generate, test in a throwaway folder, repair, write only on pass.
+- **web_research**: keyless search + digested authoritative pages.
+- **xlsx** (info/read/write/append/to_csv) and **pdf** (info/extract
+  text/merge/split/pages/rotate), formula-injection guarded.
+- **browser_*** (Playwright): goto/extract/click/fill/screenshot.
+- **scrapling** get/fetch/stealth, lazy-loaded so startup stays fast.
+- **torrent** download/status/search via aria2, archive.org webseed
+  repair included.
+- **android**: Gradle-free APK build chain (setup/new/build/install).
+- **env_fix** (find Python, fix PATH safely), **folder_watch**,
+  **book_to_skill**. Optional dependencies report install commands
+  instead of crashing.
+
+### Fixes
+- Web UI starts immediately (no CLI model picker in the way), opens the
+  browser, warms the model up, and waits up to 600s for slow model
+  loads instead of timing out at 10s. Ollama defaults to 127.0.0.1.
+- Esc+X stop: 1.5s window with an on-screen hint after Esc.
+- Auto-verify runs where the edits landed and writes the full output
+  to `.ohp/last-verify.log`.
+- CLI color: banner, prompt, spinner, tool calls; no color codes leak
+  into piped/logged output.
+- sys_info works without psutil.
+
 ## 1.3.0 — 2026-12-28
 
 A local-models-only harness, faster, safer and better overall.
