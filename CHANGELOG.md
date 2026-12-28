@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.1 — 2026-12-28
+
+Web-first fixes from real use. 95 tools, 41 tests passing.
+
+- **Web working-folder picker**: sidebar shows the current folder;
+  paste a path and click "Open this folder" to switch project
+  (session/memory/logs follow). No more listing the launch folder.
+- **Prompt queue**: type next prompts while the agent works (CLI and
+  web); they run in order instead of being lost.
+- **Completion guard**: the model is pushed to continue when planned
+  files are missing, HTML is unclosed, or placeholders remain.
+  Tool-iteration cap raised 40 -> 80.
+- **Chunked app building**: new `insert_before` tool + skeleton-first
+  workflow - one section per call, same file, same turn.
+- **Tools actually sent** for make/build/app/continue prompts
+  (English and Romanian keywords); "continue" keeps the plan.
+- `ohp <folder>` / `ohp --dir <folder>` opens that project; CLI
+  `cd`/`pwd`; banner always shows folder and version; `--version`.
+- Auto-verify log at `.ohp/last-verify.log`, runs where edits landed.
+
 ## 1.4.0 — 2026-12-28
 
 94 tools, a global installer, and a CLI with color. 41 automated tests
