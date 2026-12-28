@@ -76,18 +76,26 @@ KEEP_ALIVE = os.environ.get("AGENT_KEEP_ALIVE", "30m")
 TOOLS_MODE = os.environ.get("AGENT_TOOLS_MODE", "auto").strip().lower()
 HISTORY_MESSAGES = int(os.environ.get("AGENT_HISTORY_MESSAGES", "30"))
 HISTORY_CHARS = int(os.environ.get("AGENT_HISTORY_CHARS", "24000"))
+_AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _state_dir():
+    """Where session/memory/log live. Installed globally and run from a
+    project folder, state belongs to that project (<cwd>/.ohp/), so each
+    folder keeps its own conversation. Run from the agent's own folder
+    (the ZIP layout), state stays next to agent.py as before."""
+    cwd = os.getcwd()
+    if os.path.normcase(cwd) == os.path.normcase(_AGENT_DIR):
+        return _AGENT_DIR
+    return os.path.join(cwd, ".ohp")
+
+
 SESSION_FILE = os.environ.get(
-    "AGENT_SESSION_FILE",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "session.json"),
-)
+    "AGENT_SESSION_FILE", os.path.join(_state_dir(), "session.json"))
 MEMORY_FILE = os.environ.get(
-    "AGENT_MEMORY_FILE",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory.json"),
-)
+    "AGENT_MEMORY_FILE", os.path.join(_state_dir(), "memory.json"))
 LOG_FILE = os.environ.get(
-    "AGENT_LOG_FILE",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.log.jsonl"),
-)
+    "AGENT_LOG_FILE", os.path.join(_state_dir(), "agent.log.jsonl"))
 # Summarize old turns once history passes this many characters.
 SUMMARY_TRIGGER_CHARS = int(os.environ.get("AGENT_SUMMARY_TRIGGER_CHARS", "16000"))
 SUMMARY_KEEP_MESSAGES = int(os.environ.get("AGENT_SUMMARY_KEEP_MESSAGES", "12"))
@@ -396,6 +404,7 @@ def save_session(messages, summary=None):
     if summary is None:
         summary = load_summary()
     try:
+        os.makedirs(os.path.dirname(SESSION_FILE) or ".", exist_ok=True)
         tmp = SESSION_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(
@@ -427,6 +436,7 @@ def load_facts():
 
 
 def save_facts(facts):
+    os.makedirs(os.path.dirname(MEMORY_FILE) or ".", exist_ok=True)
     tmp = MEMORY_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"facts": facts}, f, ensure_ascii=False, indent=2)
@@ -3099,8 +3109,17 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, 
     return result
 
 
+def resolve_instructions(path):
+    """Project AGENT.md wins; otherwise fall back to the one bundled
+    with the installed agent, so `ohp` works in any folder."""
+    if os.path.isfile(path):
+        return path
+    bundled = os.path.join(_AGENT_DIR, os.path.basename(path))
+    return bundled if os.path.isfile(bundled) else path
+
+
 def load_instructions(path):
-    with open(path, "r", encoding="utf-8") as f:
+    with open(resolve_instructions(path), "r", encoding="utf-8") as f:
         return f.read()
 
 

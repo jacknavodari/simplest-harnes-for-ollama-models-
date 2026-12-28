@@ -361,6 +361,26 @@ window automatically (8K under 16 GB RAM, 16K at 16 GB, 32K at 32 GB, 64K
 at 64 GB+, always capped by the model's own context), or a number to pin it.
 
 
+## Install globally (run `ohp` in any folder)
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/jacknavodari/simplest-harnes-for-ollama-models-/main/install.ps1 | iex
+```
+
+Linux/macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jacknavodari/simplest-harnes-for-ollama-models-/main/install.sh | bash
+```
+
+Then open a new terminal in any project folder: `ohp` for the CLI,
+`ohp --web` for the web UI. Files are read/written in that folder, each
+folder keeps its own conversation/memory in `.ohp/`, and a project
+`AGENT.md` overrides the bundled instructions. Re-run the installer to
+update.
+
 ## Releases
 
 Current version: **1.3.0** (see `CHANGELOG.md`). To cut a release, bump
