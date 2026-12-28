@@ -84,6 +84,16 @@ check("same command runs twice for real", a.strip() == b.strip() == "verify-run"
 # 7. Self-check: every tool schema/group/gating valid
 check("ohp --check clean", agent.self_check() == [], str(agent.self_check()))
 
+# 8. Tool-schema budget: a turn must fit context (2026-12-28 flower/blood)
+import json as _json
+for q in ("can you make some code in blood",
+          "add background to that html app search web for picture with flower",
+          "create calendar app"):
+    tok = len(_json.dumps(agent.select_tools(q))) // 4
+    check(f"schema budget: {q[:28]}", tok < 3500, f"{tok} tok")
+check("blood tools sent on blood turn",
+      "blood_guide" in [t["function"]["name"] for t in agent.select_tools("code in blood")])
+
 print()
 if FAIL:
     print(f"E2E FAILED: {len(FAIL)} step(s): {', '.join(FAIL)}")

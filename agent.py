@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.5.6"
+__version__ = "1.5.7"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -329,18 +329,28 @@ _TOOL_GROUPS = {
     "files": {
         "delete_file", "delete_directory", "move_file", "copy_file",
         "create_directory", "zip_create", "zip_extract", "file_hash",
+    },
+    "docs": {
         "csv_preview", "json_format", "image_info", "ocr_image",
         "xlsx_info", "xlsx_read", "xlsx_write", "xlsx_append",
         "xlsx_to_csv", "pdf_info", "pdf_extract_text", "pdf_merge",
         "pdf_split", "pdf_extract_pages", "pdf_rotate", "folder_watch",
         "folder_watch_reset", "book_to_skill", "book_to_skill_check",
     },
-    "web": {"web_search", "web_research", "fetch_url", "download_url",
-            "download_youtube", "scrapling_get", "scrapling_fetch",
-            "scrapling_stealth", "browser_goto", "browser_extract",
-            "browser_click", "browser_fill", "browser_screenshot",
-            "browser_close", "torrent_download", "torrent_status",
-            "torrent_search"},
+    "web": {"web_search", "web_research", "fetch_url", "download_url"},
+    "browser": {"browser_goto", "browser_extract", "browser_click",
+                "browser_fill", "browser_screenshot", "browser_close",
+                "look_at_page"},
+    "scrape": {"scrapling_get", "scrapling_fetch", "scrapling_stealth",
+               "download_youtube"},
+    "torrent": {"torrent_download", "torrent_status", "torrent_search"},
+    "blood": {"blood_check", "blood_guide", "create_from_template",
+              "list_templates"},
+    "git": {"git_status", "git_diff", "git_log", "git_add", "git_commit",
+            "run_tests"},
+    "voice": {"speak", "transcribe_audio"},
+    "scheduler": {"schedule_add", "schedule_list", "schedule_remove"},
+    "templates": {"list_templates", "create_from_template"},
     "memory": {
         "remember_fact", "recall_facts", "forget_fact",
         "get_embeddings", "cosine_similarity",
@@ -353,7 +363,6 @@ _TOOL_GROUPS = {
         "git_log", "git_add", "git_commit", "run_tests", "look_at_page",
         "list_templates", "create_from_template", "schedule_add",
         "schedule_list", "schedule_remove", "speak", "transcribe_audio",
-        "blood_check", "blood_guide",
     },
     "utils": {
         "base64_codec", "color_convert", "hello", "lorem",
@@ -363,20 +372,30 @@ _TOOL_GROUPS = {
 _GROUP_HINTS = {
     "files": re.compile(
         r"\b(delete|remove|move|rename|copy|zip|unzip|archive|hash|checksum|"
-        r"csv|json|image|photo|picture|ocr|folder|directory|sterge|muta|xlsx|excel|pdf|book|epub|"
-        r"copiaza|arhiv)\w*\b|\.(zip|csv|json|png|jpe?g|gif|pdf|docx|xlsx)\b",
+        r"folder|directory|sterge|muta|copiaza|arhiv)\w*\b|\.zip\b",
+        re.IGNORECASE),
+    "docs": re.compile(
+        r"\b(csv|json|ocr|xlsx|excel|pdf|book|epub|spreadsheet)\b|\.(csv|json|pdf|docx|xlsx)\b",
         re.IGNORECASE),
     "web": re.compile(
-        r"\b(web|internet|online|url|website|site|download|youtube|search the|"
-        r"fetch|browse|research|scrape|torrent|magnet|cauta pe net|descarca)\b|https?://",
+        r"\b(web|internet|online|url|website|site|download|search the|"
+        r"fetch|research|cauta pe net|descarca|picture|photo|image|background)\b|https?://",
         re.IGNORECASE),
+    "browser": re.compile(r"\b(browser|screenshot|look at|click|fill)\b", re.IGNORECASE),
+    "scrape": re.compile(r"\b(scrape|scrapling|youtube)\b", re.IGNORECASE),
+    "torrent": re.compile(r"\b(torrent|magnet)\b", re.IGNORECASE),
+    "blood": re.compile(r"\bblood\b", re.IGNORECASE),
+    "git": re.compile(r"\b(git|commit|run the tests|run tests)\b", re.IGNORECASE),
+    "voice": re.compile(r"\b(speak|voice|transcribe|say it)\b", re.IGNORECASE),
+    "scheduler": re.compile(r"\b(schedul\w*|remind\w*)\b", re.IGNORECASE),
+    "templates": re.compile(r"\btemplate\b", re.IGNORECASE),
     "memory": re.compile(
         r"\b(remember|recall|forget|memorize|memory|fact|tine minte|"
         r"aminteste|uita)\b",
         re.IGNORECASE),
     "system": re.compile(
         r"\b(clipboard|recycle|system|disk|drive|cpu|ram|memory usage|"
-        r"android|apk|python|path|environment|env|git|screenshot|template|schedul\w*|remind\w*|speak|voice|transcribe|blood|run the tests|"
+        r"android|apk|python|path|environment|env|"
         r"time|date|today|clock|ora|data de azi)\b",
         re.IGNORECASE),
     "utils": re.compile(
@@ -3135,7 +3154,7 @@ def suggested_num_ctx(model=None, ram_gb=None):
     model_ctx = model_context_length(model) if model else None
     if model_ctx:
         tier = min(tier, model_ctx)
-    return max(4096, tier)
+    return max(16384, tier) if (model_ctx or 0) >= 16384 else max(4096, tier)
 
 
 def effective_num_ctx(model=None):
@@ -3277,8 +3296,10 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True,
             print("\n[context full - trimming history and retrying...]",
                   file=sys.stderr, flush=True)
             short = trim_messages(messages, model, budget_scale=0.35)
+            core = [t for t in (tools or [])
+                    if t["function"]["name"] in _CORE_TOOLS] or tools
             return _chat_once(model, short, use_tools, stream_to_stdout,
-                              on_start, on_token, tools)
+                              on_start, on_token, core)
         if not isinstance(e, (ConnectionResetError, ConnectionAbortedError,
                               BrokenPipeError)):
             raise

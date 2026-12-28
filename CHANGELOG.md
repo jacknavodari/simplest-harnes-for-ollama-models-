@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.7 — 2026-12-28
+
+- **Tool-schema budget fixed** (verified): groups were too coarse -
+  a flower-background turn sent 57 tools (~7,900 schema tokens) and
+  overflowed context; a blood turn sent 43. Groups split small
+  (blood/git/voice/scheduler/templates/browser/scrape/torrent/docs).
+  Now: blood turn 17 tools ~2,011 tok, flower turn 17 ~2,222 tok,
+  calendar 13 ~1,694 tok. verify_e2e.py enforces <3,500 tok/turn.
+- num_ctx auto floor raised to 16384 when the model supports it.
+- Context-full retry also shrinks tools to core, not just history.
+
 ## 1.5.6 — 2026-12-28
 
 - The model now knows Blood support exists (system prompt note), so

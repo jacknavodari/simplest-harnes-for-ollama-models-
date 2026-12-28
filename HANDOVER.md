@@ -40,7 +40,7 @@ Rules that follow from it:
   (`ohp` command) exists since 1.4.0 — remind him to re-run it when he
   reports behaviour that was already fixed.
 
-## Current state (2026-12-28, v1.5.6)
+## Current state (2026-12-28, v1.5.7)
 
 - **111 tools**, 41 automated tests passing (`python -m unittest`).
 - Releases: 1.3.0 (memory/summaries, permission modes, auto-verify,
