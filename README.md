@@ -330,3 +330,22 @@ all 58. That cuts schema overhead from ~6,600 tokens to ~1,500 on a typical
 coding turn — faster prompt processing and more context left for code,
 which matters most on small local models. Set `AGENT_ALL_TOOLS=1` to send
 every tool every turn.
+
+
+## Permission modes and auto-verify
+
+Three modes, switchable with the CLI `mode plan|ask|auto` command, the web
+sidebar, or `AGENT_PERMISSION_MODE`:
+
+- **plan** — read-only: the model can read, search and run read-only
+  commands (`git status`, `ls`, ...), but every mutating tool is blocked.
+- **ask** — a human yes before every mutating tool (in the web UI, mutating
+  tools are blocked with an explanation, since the browser cannot answer
+  mid-turn yet).
+- **auto** — default: only destructive commands/deletes ask, GitHub writes
+  keep their own confirmation gate.
+
+After a turn that edited files, OHP runs the project's tests once
+(auto-detected `test_*.py` → unittest, `package.json` → npm test;
+`AGENT_VERIFY_CMD` overrides, `AGENT_AUTO_VERIFY=0` disables). On failure the
+model gets the output and one repair round instead of being trusted.

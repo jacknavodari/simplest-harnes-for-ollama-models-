@@ -456,3 +456,71 @@ class TestRelevantTools(unittest.TestCase):
         full = len(_json.dumps(agent.build_tool_schemas()))
         subset = len(_json.dumps(agent.select_tools("fix agent.py")))
         self.assertLess(subset, full // 2)
+
+
+class TestPermissionModes(unittest.TestCase):
+    def setUp(self):
+        agent.set_permission_mode("auto")
+        agent._CONFIRM_HANDLER = None
+
+    def tearDown(self):
+        agent.set_permission_mode("auto")
+        agent._CONFIRM_HANDLER = None
+
+    def test_plan_blocks_writes_allows_reads(self):
+        agent.set_permission_mode("plan")
+        self.assertIn("plan mode", agent.exec_tool(
+            "create_file", {"path": "x.txt", "content": "hi"}))
+        self.assertIsNone(agent.permission_gate("read_file", {"path": "x"}))
+        self.assertIsNone(agent.permission_gate(
+            "run_command", {"command": "git status"}))
+        self.assertIn("plan mode", agent.permission_gate(
+            "run_command", {"command": "python script.py"}))
+
+    def test_ask_without_handler_blocks_mutating(self):
+        agent.set_permission_mode("ask")
+        result = agent.exec_tool("edit_file", {"path": "x", "old": "a", "new": "b"})
+        self.assertIn("NOT DONE", result)
+        self.assertIsNone(agent.permission_gate("read_file", {"path": "x"}))
+
+    def test_ask_with_handler_yes_and_no(self):
+        agent.set_permission_mode("ask")
+        agent._CONFIRM_HANDLER = lambda what: False
+        self.assertIn("denied", agent.permission_gate("create_file", {}))
+        agent._CONFIRM_HANDLER = lambda what: True
+        self.assertIsNone(agent.permission_gate("create_file", {}))
+
+    def test_auto_is_unchanged(self):
+        self.assertIsNone(agent.permission_gate("create_file", {}))
+        self.assertIsNone(agent.permission_gate(
+            "run_command", {"command": "python x.py"}))
+
+    def test_invalid_mode_rejected(self):
+        self.assertIsNone(agent.set_permission_mode("yolo"))
+        self.assertEqual(agent.PERMISSION_MODE, "auto")
+
+
+class TestAutoVerify(unittest.TestCase):
+    def test_detect_unittest_project(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "test_x.py"), "w") as f:
+                f.write("import unittest\n")
+            self.assertIn("unittest", agent.detect_verify_command(d))
+
+    def test_run_verify_pass_and_fail(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "test_x.py"), "w") as f:
+                f.write("import unittest\nclass T(unittest.TestCase):\n"
+                        "    def test_ok(self): self.assertTrue(True)\n")
+            ok, report = agent.run_verify(d)
+            self.assertTrue(ok, report)
+            with open(os.path.join(d, "test_x.py"), "w") as f:
+                f.write("import unittest\nclass T(unittest.TestCase):\n"
+                        "    def test_bad(self): self.assertTrue(False)\n")
+            ok, report = agent.run_verify(d)
+            self.assertFalse(ok)
+            self.assertIn("FAILED", report)

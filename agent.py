@@ -957,17 +957,139 @@ _DESTRUCTIVE_CMD = re.compile(
 )
 
 
+# --- Permission modes (plan / ask / auto) ---
+# Inspired by Ollama 0.40.26's experimental agent modes. plan = read-only,
+# the model can look but not touch; ask = a human yes before every mutating
+# tool; auto = current behaviour (only destructive commands/deletes ask,
+# GitHub writes keep their own confirm gate). Switch with the CLI `mode`
+# command, the web sidebar, or AGENT_PERMISSION_MODE.
+PERMISSION_MODES = ("plan", "ask", "auto")
+PERMISSION_MODE = os.environ.get("AGENT_PERMISSION_MODE", "auto").lower()
+if PERMISSION_MODE not in PERMISSION_MODES:
+    PERMISSION_MODE = "auto"
+_CONFIRM_HANDLER = None  # CLI sets this; web leaves it None (ask = blocked)
+
+
+def set_permission_mode(mode):
+    global PERMISSION_MODE
+    mode = str(mode or "").strip().lower()
+    if mode not in PERMISSION_MODES:
+        return None
+    PERMISSION_MODE = mode
+    return mode
+
+
+_MUTATING_TOOLS = {
+    "create_file", "append_file", "insert_after", "edit_file",
+    "delete_file", "delete_directory", "move_file", "copy_file",
+    "create_directory", "restore_file", "zip_create", "zip_extract",
+    "clipboard_set", "empty_recycle_bin", "download_url",
+    "download_youtube", "remember_fact", "forget_fact",
+    "github_create_issue", "github_comment", "github_update_issue",
+    "github_create_branch", "github_write_file",
+    "github_create_pull_request", "github_merge_pull_request",
+}
+_READONLY_CMD = re.compile(
+    r"^\s*(git\s+(status|diff|log|show|branch|remote)|ls|dir|pwd|cd|"
+    r"cat|type|head|tail|grep|findstr|rg|echo|whoami|python\s+--version|"
+    r"python3\s+--version|ollama\s+(list|ps|show))\b",
+    re.IGNORECASE,
+)
+
+
+def permission_gate(name, args):
+    """Error string if the current mode blocks this tool call, else None."""
+    if PERMISSION_MODE == "auto":
+        return None
+    if name == "run_command":
+        command = str((args or {}).get("command") or "")
+        if PERMISSION_MODE == "plan":
+            if _READONLY_CMD.search(command) and not _DESTRUCTIVE_CMD.search(command):
+                return None
+            return ("Error: blocked by plan mode (read-only). "
+                    "Describe the change instead, or switch mode to ask/auto.")
+        # ask mode: every command needs a yes (handled below)
+    elif name not in _MUTATING_TOOLS:
+        return None
+    if PERMISSION_MODE == "plan":
+        return (f"Error: blocked by plan mode (read-only). '{name}' changes "
+                "things; describe the plan instead, or switch mode to ask/auto.")
+    # ask mode
+    if _CONFIRM_HANDLER is None:
+        return (f"NOT DONE -- ask mode: '{name}' needs human approval, and "
+                "this interface cannot ask mid-turn. Tell the user to switch "
+                "to auto mode (or approve in the CLI), then continue.")
+    if _CONFIRM_HANDLER(f"use {name}"):
+        return None
+    return f"Error: user denied '{name}' in ask mode."
+
+
+# --- Auto-verify ---
+# After a turn that edited files, run the project's tests once instead of
+# trusting the model. AGENT_VERIFY_CMD overrides detection;
+# AGENT_AUTO_VERIFY=0 disables.
+_EDIT_TOOLS = {
+    "create_file", "append_file", "insert_after", "edit_file",
+    "move_file", "copy_file", "delete_file", "restore_file",
+    "github_write_file",
+}
+
+
+def detect_verify_command(cwd=None):
+    cmd = os.environ.get("AGENT_VERIFY_CMD", "").strip()
+    if cmd:
+        return cmd
+    cwd = cwd or os.getcwd()
+    try:
+        names = os.listdir(cwd)
+    except OSError:
+        return None
+    if any(n.startswith("test_") and n.endswith(".py") for n in names):
+        return f'"{sys.executable}" -m unittest discover -q'
+    if "package.json" in names:
+        return "npm test --silent"
+    return None
+
+
+def run_verify(cwd=None):
+    """Run the verify command; return (ok, report) or None if disabled/none."""
+    if os.environ.get("AGENT_AUTO_VERIFY") == "0":
+        return None
+    cmd = detect_verify_command(cwd)
+    if not cmd:
+        return None
+    timeout = int(os.environ.get("AGENT_VERIFY_TIMEOUT", "180"))
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, cwd=cwd or os.getcwd(),
+            capture_output=True, text=True, timeout=timeout,
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        ok = proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        return False, f"Auto-verify timed out after {timeout}s: {cmd}"
+    except Exception as e:
+        return False, f"Auto-verify could not run ({cmd}): {e}"
+    tail = out.strip()[-2000:]
+    return ok, f"Auto-verify {'passed' if ok else 'FAILED'}: {cmd}\n{tail}"
+
+
 def exec_tool(name, args):
     """Look up a tool by name in the registry and execute it with the given args."""
     entry = TOOL_REGISTRY.get(name)
     if not entry:
         return f"Error: unknown tool '{name}'"
+    blocked = permission_gate(name, args)
+    if blocked:
+        log_event("tool_denied", tool=name, mode=PERMISSION_MODE)
+        return blocked
     # Destructive shell commands need a human yes, even though delete_file
     # and delete_directory already ask inside their own implementations.
     if name == "run_command":
         command = str((args or {}).get("command") or "")
-        if _DESTRUCTIVE_CMD.search(command) and not confirm_destructive(
-            f"run destructive command: {command[:160]}"
+        if _DESTRUCTIVE_CMD.search(command) and not (
+            _CONFIRM_HANDLER
+            and _CONFIRM_HANDLER(f"run destructive command: {command[:160]}")
         ):
             log_event("tool_denied", tool=name, command=command[:200])
             return "Error: user denied this destructive command."
@@ -1507,7 +1629,7 @@ def tool_delete_file(args):
     blocked = guard_plan(path)
     if blocked:
         return blocked
-    if not confirm_destructive(f"delete file '{path}'"):
+    if not (_CONFIRM_HANDLER and _CONFIRM_HANDLER(f"delete file '{path}'")):
         return f"Delete cancelled by user: {path}"
     backup_path = backup_file(path)
     os.remove(path)
@@ -1530,7 +1652,7 @@ def tool_delete_directory(args):
     blocked = guard_plan(path)
     if blocked:
         return blocked
-    if not confirm_destructive(f"delete directory '{path}' and all its contents"):
+    if not (_CONFIRM_HANDLER and _CONFIRM_HANDLER(f"delete directory '{path}' and all its contents")):
         return f"Delete cancelled by user: {path}"
     backup_path = backup_dir(path)
     shutil.rmtree(path)
@@ -2806,7 +2928,7 @@ def main():
     # TOOLS was built at import time, before plugins registered themselves.
     global TOOLS
     TOOLS = build_tool_schemas()
-    global selected_model_name, instructions_file, _ACTIVE_WATCHER
+    global selected_model_name, instructions_file, _ACTIVE_WATCHER, _CONFIRM_HANDLER
     # Parse flags from the command line (--color / --no-color / --web).
     # Last flag wins; all flags are removed so none leak into positional
     # args. _ANSI_ENABLED is reset so the force flag applies to this session.
@@ -2835,6 +2957,8 @@ def main():
         model_info = chosen
     instructions_file = sys.argv[2] if len(sys.argv) > 2 else "AGENT.md"
     selected_model_name = model_name
+    if not _web_mode:
+        _CONFIRM_HANDLER = confirm_destructive
     if _web_mode:
         # Block: returning here would exit the process and kill the
         # daemon server thread immediately.
@@ -2912,6 +3036,18 @@ def main():
             save_session(messages, summary="")
             _PLANNED_FILES.clear()
             print("Conversation cleared.\n")
+            continue
+
+        if lower == "mode" or lower.startswith("mode "):
+            wanted = lower[4:].strip()
+            if not wanted:
+                print(f"Permission mode: {PERMISSION_MODE} "
+                      "(plan = read-only, ask = approve mutating tools, "
+                      "auto = only destructive actions ask)\n")
+            elif set_permission_mode(wanted):
+                print(f"Permission mode: {PERMISSION_MODE}\n")
+            else:
+                print("Usage: mode plan|ask|auto\n")
             continue
 
         if lower == "reload":
@@ -2999,6 +3135,7 @@ def main():
                 print(f"{ANSI_BOLD}Commands:{ANSI_RESET}")
                 print(f"  {ANSI_CYAN}quit{ANSI_RESET}            exit the agent")
                 print(f"  {ANSI_CYAN}reload{ANSI_RESET}          re-read AGENT.md without restarting")
+                print(f"  {ANSI_CYAN}mode [plan|ask|auto]{ANSI_RESET}  permission mode (plan=read-only)")
                 print(f"  {ANSI_CYAN}ollamalist{ANSI_RESET}      list all models and their capabilities (TOOLS/VISION/EMBED)")
                 print(f"  {ANSI_CYAN}embedlist{ANSI_RESET}       list embedding models and verify they return vectors")
                 print(f"  {ANSI_CYAN}backups{ANSI_RESET}         show the automatic backup store (_agent_backups/)")
@@ -3011,6 +3148,7 @@ def main():
                 print("Commands:")
                 print("  quit            exit the agent")
                 print("  reload          re-read AGENT.md without restarting")
+                print("  mode [plan|ask|auto]  permission mode (plan=read-only)")
                 print("  ollamalist      list all models and their capabilities (TOOLS/VISION/EMBED)")
                 print("  embedlist       list embedding models and verify they return vectors")
                 print("  backups         show the automatic backup store (_agent_backups/)")
@@ -3108,6 +3246,8 @@ def main():
 
             total_start = time.monotonic()
             tools_used = 0
+            edits_made = 0
+            verify_done = False
             user_msg_idx = len(messages) - 1  # Track user message position
             tool_iterations = 0
             MAX_TOOL_ITERATIONS = 40
@@ -3201,6 +3341,21 @@ def main():
                 # Add the assistant message
                 messages.append(msg)
 
+                # Auto-verify: edits happened and the model thinks it is
+                # done -- run the tests once; on failure give it one repair
+                # round with the output instead of trusting it.
+                if not msg.get("tool_calls") and edits_made and not verify_done:
+                    verify_done = True
+                    result = run_verify()
+                    if result is not None:
+                        ok, report = result
+                        print(f"\n  {report.splitlines()[0]}")
+                        if not ok:
+                            messages.append({
+                                "role": "user",
+                                "content": report + "\nFix the failure, then finish.",
+                            })
+                            continue
                 # If no tool calls, we're done
                 if not msg.get("tool_calls"):
                     total = time.monotonic() - total_start
@@ -3249,6 +3404,8 @@ def main():
                     result = exec_tool(tool_name, tool_args)
                     tool_time = time.monotonic() - t0
                     tools_used += 1
+                    if tool_name in _EDIT_TOOLS and not result.startswith("Error"):
+                        edits_made += 1
                     result = show_tool_result(tool_name, result, tool_time)
                     messages.append({"role": "tool", "content": result})
 
@@ -3312,6 +3469,14 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 <div class="sidebar-section">
 <label>Model</label>
 <select id="modelSelect"><option>Loading...</option></select>
+</div>
+<div class="sidebar-section">
+<label>Permission mode</label>
+<select id="modeSelect">
+<option value="auto">auto (only destructive asks)</option>
+<option value="ask">ask (approve mutating tools)</option>
+<option value="plan">plan (read-only)</option>
+</select>
 </div>
 <div class="sidebar-section">
 <label>Tools</label>
@@ -3483,6 +3648,8 @@ bubble.appendChild(segment);
 scrollDown();
 } else if (ev.type === 'done') {
 if (!gotToken && ev.content) { segment.textContent = ev.content; bubble.style.display = ''; }
+} else if (ev.type === 'verify') {
+addMsg('system', ev.content || 'Auto-verify done.');
 } else if (ev.type === 'stopped') {
 addMsg('system', 'Stopped.');
 } else if (ev.type === 'error') {
@@ -3548,6 +3715,13 @@ e.preventDefault();
 stopAgent();
 }
 escAt = 0;
+});
+const modeSel = document.getElementById('modeSelect');
+api('/api/mode').then(r => { if (r.mode) modeSel.value = r.mode; });
+modeSel.addEventListener('change', async (e) => {
+const r = await apiPost('/api/mode', {mode: e.target.value});
+if (r.error) addMsg('error', r.error);
+else addMsg('system', 'Permission mode: ' + r.mode);
 });
 document.getElementById('modelSelect').addEventListener('change', (e) => {
 const m = models[Number(e.target.value)];
@@ -3628,6 +3802,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                 "models": list_all_models(),
                 "selected": selected_model_name,
             })
+        elif self.path == "/api/mode":
+            self._write_json(200, {"mode": PERMISSION_MODE})
         elif self.path == "/api/history":
             self._write_json(200, {"messages": load_session()})
         elif self.path == "/api/status":
@@ -3635,13 +3811,20 @@ class ChatHandler(BaseHTTPRequestHandler):
                 "status": "busy" if _CHAT_LOCK.locked() else "running",
                 "busy": _CHAT_LOCK.locked(),
                 "model": selected_model_name,
+                "mode": PERMISSION_MODE,
             })
         else:
             self._write_json(404, {"error": "Not found"})
 
     def do_POST(self):
         global TOOLS
-        if self.path == "/api/stop":
+        if self.path == "/api/mode":
+            mode = set_permission_mode(self._read_body().get("mode"))
+            if mode:
+                self._write_json(200, {"mode": mode})
+            else:
+                self._write_json(400, {"error": "mode must be plan, ask or auto"})
+        elif self.path == "/api/stop":
             if _CHAT_LOCK.locked():
                 _request_interrupt()
                 self._write_json(200, {"status": "stopping"})
@@ -3719,7 +3902,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                 tool_results = []
 
                 iters = 0
-                while tool_calls_raw and iters < 40:
+                edits_made = 0
+                verify_done = False
+                while iters < 40 and (tool_calls_raw or (edits_made and not verify_done)):
                     iters += 1
                     # Assistant tool-call message must come BEFORE tool results.
                     msgs.append({"role": "assistant", "content": content, "tool_calls": tool_calls_raw})
@@ -3737,6 +3922,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                         tresult = exec_tool(tname, targs)
                         if not isinstance(tresult, str):
                             tresult = str(tresult)
+                        if tname in _EDIT_TOOLS and not tresult.startswith("Error"):
+                            edits_made += 1
                         tool_results.append({"name": tname, "result": tresult[:1000]})
                         self._write_event(
                             {"type": "tool", "name": tname, "result": tresult[:1000]}
@@ -3755,6 +3942,29 @@ class ChatHandler(BaseHTTPRequestHandler):
                     )
                     content = msg.get("content", "")
                     tool_calls_raw = msg.get("tool_calls", [])
+                    if not tool_calls_raw and edits_made and not verify_done:
+                        verify_done = True
+                        result = run_verify()
+                        if result is not None:
+                            ok, report = result
+                            self._write_event(
+                                {"type": "verify", "content": report.splitlines()[0]}
+                            )
+                            if not ok:
+                                msgs.append({"role": "assistant", "content": content})
+                                msgs.append({
+                                    "role": "user",
+                                    "content": report + "\nFix the failure, then finish.",
+                                })
+                                msg = chat(
+                                    model_name, msgs, use_tools=True,
+                                    stream_to_stdout=False, tools=turn_tools,
+                                    on_token=lambda delta: self._write_event(
+                                        {"type": "token", "content": delta}
+                                    ),
+                                )
+                                content = msg.get("content", "")
+                                tool_calls_raw = msg.get("tool_calls", [])
 
                 msgs.append({"role": "assistant", "content": content})
                 save_session(msgs)
