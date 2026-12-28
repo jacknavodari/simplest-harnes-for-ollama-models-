@@ -3329,6 +3329,9 @@ def main():
     # args. _ANSI_ENABLED is reset so the force flag applies to this session.
     global _COLOR_FORCE, _ANSI_ENABLED
     args = sys.argv[1:]
+    if "--version" in args or "-V" in args:
+        print(f"OHP {__version__}")
+        return
     _COLOR_FORCE = None
     _web_mode = False
     for a in args:
@@ -3425,16 +3428,15 @@ def main():
               "'doctor', 'ollamalist', 'backups', 'attach <path>', 'help'")
         print(f"{_c('Stop:', ANSI_BOLD, ANSI_YELLOW)} press Esc then X (or Ctrl+C) mid-answer\n")
     else:
-        print(f"Model: {model_name}")
+        print(f"OHP v{__version__} - local-model harness")
+        print(f"Model: {model_name}   Mode: {PERMISSION_MODE}")
+        print(f"Folder: {os.getcwd()}  (cd <folder> switches project)")
         print(f"Instructions: {instructions_file}")
-        if use_tools:
-            print("Tools: create/read/edit/delete files, list dirs, run commands")
-        else:
-            print("Tools: model does not support tool calling (text only)")
+        print(f"Tools: {len(TOOL_REGISTRY)} available (relevant ones sent per turn)")
         if model_has_vision:
-            print("Vision: yes — use 'attach <image path>' to send images")
-        print("Commands: 'quit', 'reload', 'ollamalist', 'embedlist', 'backups', 'colorcheck', 'attach <path>', 'clearattach', 'help'")
-        print("Stop: press Esc then X (or Ctrl+C) to stop the agent mid-answer\n")
+            print("Vision: yes - use 'attach <image path>'")
+        print("Commands: 'quit', 'reload', 'mode plan|ask|auto', 'doctor', 'ollamalist', 'backups', 'attach <path>', 'help'")
+        print("Stop: press Esc then X (or Ctrl+C) mid-answer\n")
     if _COLOR_FORCE is True:
         print("Colors: forced ON (--color)\n")
     elif _COLOR_FORCE is False:
