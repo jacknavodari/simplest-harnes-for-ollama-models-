@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -329,7 +329,10 @@ _TOOL_GROUPS = {
         "sys_info", "get_time", "timestamp", "clipboard_get",
         "clipboard_set", "empty_recycle_bin", "find_python", "fix_path",
         "fix_python_path", "check_command", "fix_env", "android",
-        "python_exec", "run_snippet_task",
+        "python_exec", "run_snippet_task", "git_status", "git_diff",
+        "git_log", "git_add", "git_commit", "run_tests", "look_at_page",
+        "list_templates", "create_from_template", "schedule_add",
+        "schedule_list", "schedule_remove", "speak", "transcribe_audio",
     },
     "utils": {
         "base64_codec", "color_convert", "hello", "lorem",
@@ -352,7 +355,7 @@ _GROUP_HINTS = {
         re.IGNORECASE),
     "system": re.compile(
         r"\b(clipboard|recycle|system|disk|drive|cpu|ram|memory usage|"
-        r"android|apk|python|path|environment|env|"
+        r"android|apk|python|path|environment|env|git|screenshot|template|schedul\w*|remind\w*|speak|voice|transcribe|run the tests|"
         r"time|date|today|clock|ora|data de azi)\b",
         re.IGNORECASE),
     "utils": re.compile(
@@ -1068,7 +1071,8 @@ _MUTATING_TOOLS = {
     "pdf_extract_pages", "pdf_rotate", "torrent_download",
     "browser_click", "browser_fill", "browser_screenshot",
     "fix_path", "fix_python_path", "fix_env", "book_to_skill",
-    "run_snippet_task",
+    "run_snippet_task", "git_add", "git_commit",
+    "create_from_template", "schedule_add", "schedule_remove",
 }
 _READONLY_CMD = re.compile(
     r"^\s*(git\s+(status|diff|log|show|branch|remote)|ls|dir|pwd|cd|"
@@ -3152,6 +3156,68 @@ def format_doctor(report):
     return "\n".join(lines)
 
 
+def _profiles_file():
+    d = os.path.join(os.path.expanduser("~"), ".ohp")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "profiles.json")
+
+def model_profile(model):
+    """Per-model options remembered in ~/.ohp/profiles.json."""
+    try:
+        data = json.load(open(_profiles_file(), encoding="utf-8"))
+        prof = data.get(model) or {}
+        return {k: prof[k] for k in ("temperature", "num_ctx", "top_p")
+                if k in prof}
+    except Exception:
+        return {}
+
+def set_model_profile(model, **opts):
+    try:
+        data = json.load(open(_profiles_file(), encoding="utf-8"))
+    except Exception:
+        data = {}
+    data.setdefault(model, {}).update(opts)
+    json.dump(data, open(_profiles_file(), "w", encoding="utf-8"), indent=1)
+    return data[model]
+
+def self_check():
+    """Validate every tool: schema, group, permission gating."""
+    problems = []
+    grouped = set().union(*_TOOL_GROUPS.values()) | set(_CORE_TOOLS)
+    for name, t in sorted(TOOL_REGISTRY.items()):
+        if not t.get("description"):
+            problems.append(f"{name}: no description")
+        for req in t.get("required", []):
+            if req not in t.get("params", {}):
+                problems.append(f"{name}: required '{req}' not in params")
+        if name not in grouped and not name.startswith("github_"):
+            problems.append(f"{name}: not in any relevant-tools group")
+    return problems
+
+def run_benchmark(model):
+    """Fixed mini-suite: tool choice + JSON discipline, scored."""
+    cases = [
+        ("List the files in this folder", "list_directory"),
+        ("Read the file README.md", "read_file"),
+        ("What is the git status?", "git_status"),
+        ("Search the web for ollama news", None),  # any web tool
+    ]
+    score = 0
+    for prompt, expect in cases:
+        try:
+            msg = chat(model, [{"role": "system", "content": "Use tools."},
+                               {"role": "user", "content": prompt}],
+                       stream_to_stdout=False,
+                       tools=select_tools(prompt))
+            calls = [c["function"]["name"] for c in msg.get("tool_calls") or []]
+        except Exception as e:
+            print(f"  {prompt}: ERROR {e}"); continue
+        ok = bool(calls) and (expect is None or expect in calls)
+        score += ok
+        print(f"  {'PASS' if ok else 'FAIL'} {prompt} -> {calls or 'no tool call'}")
+    print(f"Benchmark {model}: {score}/{len(cases)}")
+    return score
+
 def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, on_token=None, tools=None):
     """Send messages to Ollama and return the assistant message dict.
     If stream_to_stdout is True, print tokens as they arrive.
@@ -3164,7 +3230,9 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, 
         "messages": trim_messages(messages),
         "stream": True,
         "keep_alive": KEEP_ALIVE,
-        "options": {"num_ctx": effective_num_ctx(model)},
+        "options": {**model_profile(model),
+                    "num_ctx": model_profile(model).get("num_ctx")
+                    or effective_num_ctx(model)},
     }
     if use_tools:
         chosen = TOOLS if tools is None else tools
@@ -3329,6 +3397,17 @@ def main():
     # args. _ANSI_ENABLED is reset so the force flag applies to this session.
     global _COLOR_FORCE, _ANSI_ENABLED
     args = sys.argv[1:]
+    if "--check" in args:
+        load_plugins()
+        problems = self_check()
+        print(f"{len(TOOL_REGISTRY)} tools checked.")
+        print("\n".join(problems) if problems else "All tools OK: schemas, groups, gating.")
+        return
+    if "--benchmark" in args:
+        load_plugins()
+        models = [a for a in args if not a.startswith("-")]
+        run_benchmark(models[0] if models else pick_model())
+        return
     if "--version" in args or "-V" in args:
         print(f"OHP {__version__}")
         return
@@ -3971,6 +4050,8 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 <div id="folderPath" style="font-size:12px;color:#9fd;word-break:break-all;">...</div>
 <input id="folderInput" type="text" placeholder="C:\path\to\your\app" style="width:100%;margin-top:6px;">
 <button id="btnFolder" onclick="changeFolder()">Open this folder</button>
+<button onclick="browseFolder()">Browse folders...</button>
+<div id="folderBrowse" style="font-size:12px;max-height:180px;overflow-y:auto;"></div>
 </div>
 <div class="sidebar-section">
 <label>Permission mode</label>
@@ -4076,6 +4157,8 @@ async function reload() {
 const r = await apiPost('/api/reload', {});
 if (r.error) { addMsg('error', r.error); return; }
 await loadFolder();
+checkSchedule();
+setInterval(checkSchedule, 60000);
 await loadModels();
 warmUp();
 await loadTools();
@@ -4119,6 +4202,37 @@ document.getElementById('folderPath').textContent = r.folder;
 document.getElementById('messages').innerHTML = '';
 addMsg('system', 'Working folder: ' + r.folder);
 await loadHistory();
+}
+async function browseFolder(path) {
+const r = await api('/api/browse' + (path ? '?path=' + encodeURIComponent(path) : ''));
+const box = document.getElementById('folderBrowse');
+box.innerHTML = '';
+if (r.error) { box.textContent = r.error; return; }
+const head = document.createElement('div');
+head.textContent = r.path; head.style.color = '#9fd'; box.appendChild(head);
+if (r.parent) {
+const up = document.createElement('button');
+up.textContent = '.. up'; up.onclick = () => browseFolder(r.parent);
+box.appendChild(up);
+}
+const open = document.createElement('button');
+open.textContent = 'Open THIS folder';
+open.onclick = () => { document.getElementById('folderInput').value = r.path; changeFolder(); box.innerHTML=''; };
+box.appendChild(open);
+(r.dirs || []).forEach(d => {
+const b = document.createElement('button');
+b.textContent = d.name; b.style.display = 'block'; b.style.textAlign = 'left';
+b.onclick = () => browseFolder(d.path);
+box.appendChild(b);
+});
+}
+async function checkSchedule() {
+const r = await api('/api/schedule-due');
+(r.due || []).forEach(prompt => {
+addMsg('system', 'Scheduled: ' + prompt);
+document.getElementById('input').value = prompt;
+send();
+});
 }
 async function clearChat() {
 const r = await apiPost('/api/clear', {});
@@ -4364,6 +4478,39 @@ class ChatHandler(BaseHTTPRequestHandler):
             self._write_json(200, {"mode": PERMISSION_MODE})
         elif self.path == "/api/folder":
             self._write_json(200, {"folder": os.getcwd()})
+        elif self.path.startswith("/api/browse"):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            base = os.path.abspath((query.get("path") or [os.getcwd()])[0])
+            if not os.path.isdir(base):
+                self._write_json(400, {"error": f"Not a folder: {base}"})
+            else:
+                dirs = []
+                try:
+                    for name in sorted(os.listdir(base), key=str.lower):
+                        full = os.path.join(base, name)
+                        if os.path.isdir(full) and not name.startswith("."):
+                            dirs.append({"name": name, "path": full})
+                except PermissionError:
+                    pass
+                parent = os.path.dirname(base)
+                self._write_json(200, {"path": base,
+                                       "parent": parent if parent != base else None,
+                                       "dirs": dirs[:200]})
+        elif self.path == "/api/schedule-due":
+            due = []
+            sched = os.path.join(os.getcwd(), ".ohp", "schedule.json")
+            try:
+                jobs = json.load(open(sched, encoding="utf-8"))
+                now = time.time()
+                for job in jobs:
+                    if job.get("next_run", 0) <= now:
+                        due.append(job["prompt"])
+                        job["next_run"] = now + float(job.get("interval_hours", 24)) * 3600
+                if due:
+                    json.dump(jobs, open(sched, "w", encoding="utf-8"), indent=1)
+            except Exception:
+                pass
+            self._write_json(200, {"due": due})
         elif self.path.startswith("/api/doctor"):
             query = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)

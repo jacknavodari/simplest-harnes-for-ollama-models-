@@ -3,7 +3,7 @@
 
 > **Working on this repo? Read [HANDOVER.md](HANDOVER.md) first** — mandate, current state, roadmap — and update it after every change.
 A feature-rich harness that reads AGENT.md as instructions and runs an Ollama chat loop.
-Supports **tool calling** (95 tools), **vision models**, **embeddings**, **web search**, **YouTube downloads**, and a **web UI**.
+Supports **tool calling** (109 tools), **vision models**, **embeddings**, **web search**, **YouTube downloads**, and a **web UI**.
 
 ## Setup
 

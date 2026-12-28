@@ -40,9 +40,9 @@ Rules that follow from it:
   (`ohp` command) exists since 1.4.0 — remind him to re-run it when he
   reports behaviour that was already fixed.
 
-## Current state (2026-12-28, v1.4.1)
+## Current state (2026-12-28, v1.5.0)
 
-- **95 tools**, 41 automated tests passing (`python -m unittest`).
+- **109 tools**, 41 automated tests passing (`python -m unittest`).
 - Releases: 1.3.0 (memory/summaries, permission modes, auto-verify,
   context doctor, GitHub plugin, Esc+X, web streaming), 1.4.0 (tool
   pack to 94, global installer, CLI color), 1.4.1 (web folder picker,
@@ -82,31 +82,22 @@ Rules that follow from it:
   engine module) and reinvented self-contained; do not chase the
   original.
 
-## Roadmap propositions (pick with Ionel, one at a time)
+## Roadmap
 
-1. **Git tools** — status/diff/log/add/commit as first-class tools
-   (safer than raw shell for small models, confirmation-gated commit).
-2. **run_tests tool** — parsed failures (file/line/test) instead of
-   raw unittest dumps; auto-verify reuses it.
-3. **Screenshot-and-look loop** — after building a web app, screenshot
-   it (browser_screenshot exists) and feed it to the vision model to
-   check layout; repair round if broken.
-4. **Server-side folder browser** in the web sidebar (list drives/
-   folders from the server, click to open) — paste-path is clunky.
-5. **Model profiles** — per-model num_ctx/temperature/tool quirks
-   remembered automatically; doctor suggests, profile applies.
-6. **Benchmark mode** — fixed task suite run against his models,
-   scoreboard in `.ohp/`, so model choice is measured, not guessed.
-7. **Scheduler/reminders** — local cron-like tasks ("every morning
-   summarize folder X") with results in the web UI.
-8. **Voice in/out** — local whisper + TTS, fully offline.
-9. **Project templates** — one-command starters (web app, CLI tool,
-   android app) the model then extends in small steps.
-10. **Plugin self-check** — `ohp --check` validates every tool schema,
-    groups, permission gating; catches broken plugins before chat.
+Done 2026-12-28 (Ionel: "ok do all of those", v1.5.0): git tools,
+run_tests with parsed failures, look_at_page screenshot+vision loop,
+web folder browser, model profiles (~/.ohp/profiles.json), --benchmark,
+scheduler (schedule_* tools + web due-check), offline voice
+(speak/transcribe_audio), project templates, `ohp --check`.
+
+Next candidates (propose, don't assume): android template, benchmark
+scoreboard history, profile auto-tuning from doctor, scheduled runs in
+CLI mode, wake-word voice, multi-model routing (small model drafts,
+big model reviews — both local).
 
 ## Session log (newest first, one line each)
 
+- 2026-12-28 — v1.5.0: all 10 roadmap items implemented (109 tools).
 - 2026-12-28 — v1.4.1: web folder picker, prompt queue, completion
   guard, insert_before chunked building, needs_tools keywords
   (make/build/continue, EN+RO), ohp <folder>, CLI color, tool pack

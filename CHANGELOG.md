@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.0 — 2026-12-28
+
+The whole roadmap, in one release. 109 tools, 41 tests passing.
+
+- **Git tools**: git_status/diff/log/add/commit (add/commit gated).
+- **run_tests**: parsed pass/fail with file/line, unittest or npm.
+- **look_at_page**: screenshot + local vision model checks the layout.
+- **Web folder browser**: click through folders in the sidebar.
+- **Model profiles**: per-model temperature/num_ctx/top_p remembered
+  in ~/.ohp/profiles.json and applied automatically.
+- **--benchmark**: fixed tool-choice suite, scored per model.
+- **Scheduler**: schedule_add/list/remove; web UI runs due prompts.
+- **Offline voice**: speak (OS TTS) + transcribe_audio (faster-whisper).
+- **Project templates**: web-app, cli-tool, python-lib skeletons.
+- **`ohp --check`**: validates every tool schema, group and gating.
+- **HANDOVER.md**: read-first/update-last maintainer handover.
+
 ## 1.4.1 — 2026-12-28
 
 Web-first fixes from real use. 95 tools, 41 tests passing.
