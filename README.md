@@ -349,3 +349,13 @@ After a turn that edited files, OHP runs the project's tests once
 (auto-detected `test_*.py` → unittest, `package.json` → npm test;
 `AGENT_VERIFY_CMD` overrides, `AGENT_AUTO_VERIFY=0` disables). On failure the
 model gets the output and one repair round instead of being trusted.
+
+
+## Context doctor
+
+`doctor` in the CLI (or the Context Doctor button in the web sidebar)
+reports the model's real context length (from Ollama `/api/show`), system
+RAM, the effective `num_ctx`, a suggested size for your machine, and how
+many tokens the tool schemas cost. Set `AGENT_NUM_CTX=auto` to size the
+window automatically (8K under 16 GB RAM, 16K at 16 GB, 32K at 32 GB, 64K
+at 64 GB+, always capped by the model's own context), or a number to pin it.

@@ -524,3 +524,53 @@ class TestAutoVerify(unittest.TestCase):
             ok, report = agent.run_verify(d)
             self.assertFalse(ok)
             self.assertIn("FAILED", report)
+
+
+class TestContextDoctor(unittest.TestCase):
+    def test_suggested_tiers_by_ram(self):
+        self.assertEqual(agent.suggested_num_ctx(None, ram_gb=8), 8192)
+        self.assertEqual(agent.suggested_num_ctx(None, ram_gb=16), 16384)
+        self.assertEqual(agent.suggested_num_ctx(None, ram_gb=32), 32768)
+        self.assertEqual(agent.suggested_num_ctx(None, ram_gb=64), 65536)
+
+    def test_suggested_capped_by_model_context(self):
+        original = agent.model_context_length
+        agent.model_context_length = lambda model: 8192
+        try:
+            self.assertEqual(agent.suggested_num_ctx("m", ram_gb=64), 8192)
+        finally:
+            agent.model_context_length = original
+
+    def test_doctor_warns_when_below_suggested(self):
+        original_ctx = agent.model_context_length
+        original_ram = agent.system_ram_gb
+        agent.model_context_length = lambda model: 131072
+        agent.system_ram_gb = lambda: 32.0
+        try:
+            report = agent.context_doctor("big-model")
+        finally:
+            agent.model_context_length = original_ctx
+            agent.system_ram_gb = original_ram
+        self.assertEqual(report["suggested_num_ctx"], 32768)
+        self.assertTrue(any("below the suggested" in w
+                            for w in report["warnings"]))
+        self.assertGreater(report["tool_schema_tokens_all"],
+                           report["tool_schema_tokens_core"])
+
+    def test_doctor_endpoint(self):
+        import json as _json
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), agent.ChatHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = (f"http://127.0.0.1:{server.server_address[1]}"
+                   "/api/doctor?model=fake")
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                data = _json.loads(resp.read())
+            self.assertIn("effective_num_ctx", data)
+            self.assertIn("warnings", data)
+        finally:
+            server.shutdown(); server.server_close()

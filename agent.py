@@ -51,12 +51,15 @@ OLLAMA_EMBED_URL = "http://localhost:11434/api/embed"
 
 # --- Memory + speed settings (override with environment variables) ---
 # AGENT_NUM_CTX: context window sent to Ollama. 8192 is a good balance;
-#   bigger = remembers more per request but slower first token.
+#   bigger = remembers more per request but slower first token and more
+#   KV-cache RAM/VRAM. "auto" sizes it from the model's real context and
+#   system RAM (see the `doctor` command).
 # AGENT_KEEP_ALIVE: keep the model loaded between messages (no reload wait).
 # AGENT_TOOLS_MODE: auto = send tool schemas only when the message looks
 #   like it needs tools (much faster for plain chat); always / never.
 # AGENT_SESSION_FILE: where conversation history is saved between runs.
-NUM_CTX = int(os.environ.get("AGENT_NUM_CTX", "8192"))
+_NUM_CTX_RAW = os.environ.get("AGENT_NUM_CTX", "8192").strip().lower()
+NUM_CTX = None if _NUM_CTX_RAW == "auto" else int(_NUM_CTX_RAW)
 KEEP_ALIVE = os.environ.get("AGENT_KEEP_ALIVE", "30m")
 TOOLS_MODE = os.environ.get("AGENT_TOOLS_MODE", "auto").strip().lower()
 HISTORY_MESSAGES = int(os.environ.get("AGENT_HISTORY_MESSAGES", "30"))
@@ -2788,6 +2791,149 @@ def pick_model():
 TOOLS = build_tool_schemas()
 
 
+# --- Context doctor ---
+# OHP used to always send num_ctx=8192 while new local models support
+# 128K+ and Ollama recommends 64K for coding agents -- but a huge window
+# costs KV-cache memory and first-token time, so size it deliberately.
+_MODEL_CTX_CACHE = {}
+
+
+def system_ram_gb():
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            status = _MemStatus()
+            status.dwLength = ctypes.sizeof(_MemStatus)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+            return round(status.ullTotalPhys / (1024 ** 3), 1)
+        return round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+                     / (1024 ** 3), 1)
+    except Exception:
+        return None
+
+
+def model_context_length(model):
+    """The model's trained context from Ollama /api/show, or None."""
+    if not model:
+        return None
+    if model in _MODEL_CTX_CACHE:
+        return _MODEL_CTX_CACHE[model]
+    result = None
+    try:
+        data = json.dumps({"model": model}).encode()
+        req = urllib.request.Request(
+            "http://localhost:11434/api/show", data=data,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            info = json.loads(resp.read())
+        for key, value in (info.get("model_info") or {}).items():
+            if key.endswith("context_length") and isinstance(value, int):
+                result = value
+                break
+        if result is None:
+            match = re.search(r"num_ctx\s+(\d+)", info.get("parameters") or "")
+            if match:
+                result = int(match.group(1))
+    except Exception:
+        result = None
+    _MODEL_CTX_CACHE[model] = result
+    return result
+
+
+def suggested_num_ctx(model=None, ram_gb=None):
+    ram = system_ram_gb() if ram_gb is None else ram_gb
+    if ram is None:
+        tier = 16384
+    elif ram >= 64:
+        tier = 65536
+    elif ram >= 32:
+        tier = 32768
+    elif ram >= 16:
+        tier = 16384
+    else:
+        tier = 8192
+    model_ctx = model_context_length(model) if model else None
+    if model_ctx:
+        tier = min(tier, model_ctx)
+    return max(4096, tier)
+
+
+def effective_num_ctx(model=None):
+    """num_ctx actually sent: the env number, or auto-sized."""
+    if NUM_CTX is not None:
+        return NUM_CTX
+    return suggested_num_ctx(model)
+
+
+def context_doctor(model=None):
+    """Report on context sizing: model limit, RAM, schema overhead."""
+    model_ctx = model_context_length(model) if model else None
+    ram = system_ram_gb()
+    effective = effective_num_ctx(model)
+    suggested = suggested_num_ctx(model, ram)
+    all_tokens = len(json.dumps(build_tool_schemas())) // 4
+    core_tokens = len(json.dumps(select_tools("fix the code"))) // 4
+    warnings = []
+    if model_ctx and effective > model_ctx:
+        warnings.append(
+            f"num_ctx {effective} exceeds the model's {model_ctx} context; "
+            "Ollama will cap it and waste KV cache.")
+    if effective < suggested:
+        warnings.append(
+            f"num_ctx {effective} is below the suggested {suggested} for "
+            f"this machine; coding turns will trim history sooner. "
+            "Try AGENT_NUM_CTX=auto.")
+    if core_tokens > effective * 0.4:
+        warnings.append(
+            f"Core tool schemas alone are ~{core_tokens} tokens, over 40% "
+            f"of the {effective} window.")
+    if not model_ctx:
+        warnings.append(
+            "Could not read the model's context from Ollama "
+            "(is it running and the model pulled?).")
+    return {
+        "model": model,
+        "model_context": model_ctx,
+        "ram_gb": ram,
+        "configured": _NUM_CTX_RAW,
+        "effective_num_ctx": effective,
+        "suggested_num_ctx": suggested,
+        "tool_schema_tokens_all": all_tokens,
+        "tool_schema_tokens_core": core_tokens,
+        "warnings": warnings,
+    }
+
+
+def format_doctor(report):
+    lines = [
+        f"Context doctor -- model: {report['model'] or '(none)'}",
+        f"  model context:   {report['model_context'] or 'unknown'}",
+        f"  system RAM:      {report['ram_gb'] or 'unknown'} GB",
+        f"  AGENT_NUM_CTX:   {report['configured']}",
+        f"  effective ctx:   {report['effective_num_ctx']}",
+        f"  suggested ctx:   {report['suggested_num_ctx']}",
+        f"  tool schemas:    ~{report['tool_schema_tokens_core']} tokens "
+        f"(core turn) / ~{report['tool_schema_tokens_all']} (all tools)",
+    ]
+    for warning in report["warnings"]:
+        lines.append(f"  ! {warning}")
+    if not report["warnings"]:
+        lines.append("  OK: context sizing looks sane.")
+    return "\n".join(lines)
+
+
 def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, on_token=None, tools=None):
     """Send messages to Ollama and return the assistant message dict.
     If stream_to_stdout is True, print tokens as they arrive.
@@ -2800,7 +2946,7 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, 
         "messages": trim_messages(messages),
         "stream": True,
         "keep_alive": KEEP_ALIVE,
-        "options": {"num_ctx": NUM_CTX},
+        "options": {"num_ctx": effective_num_ctx(model)},
     }
     if use_tools:
         chosen = TOOLS if tools is None else tools
@@ -3038,6 +3184,10 @@ def main():
             print("Conversation cleared.\n")
             continue
 
+        if lower == "doctor":
+            print(format_doctor(context_doctor(model_name)) + "\n")
+            continue
+
         if lower == "mode" or lower.startswith("mode "):
             wanted = lower[4:].strip()
             if not wanted:
@@ -3136,6 +3286,7 @@ def main():
                 print(f"  {ANSI_CYAN}quit{ANSI_RESET}            exit the agent")
                 print(f"  {ANSI_CYAN}reload{ANSI_RESET}          re-read AGENT.md without restarting")
                 print(f"  {ANSI_CYAN}mode [plan|ask|auto]{ANSI_RESET}  permission mode (plan=read-only)")
+                print(f"  {ANSI_CYAN}doctor{ANSI_RESET}          context sizing report (num_ctx, RAM, schema overhead)")
                 print(f"  {ANSI_CYAN}ollamalist{ANSI_RESET}      list all models and their capabilities (TOOLS/VISION/EMBED)")
                 print(f"  {ANSI_CYAN}embedlist{ANSI_RESET}       list embedding models and verify they return vectors")
                 print(f"  {ANSI_CYAN}backups{ANSI_RESET}         show the automatic backup store (_agent_backups/)")
@@ -3149,6 +3300,7 @@ def main():
                 print("  quit            exit the agent")
                 print("  reload          re-read AGENT.md without restarting")
                 print("  mode [plan|ask|auto]  permission mode (plan=read-only)")
+                print("  doctor          context sizing report (num_ctx, RAM, schema overhead)")
                 print("  ollamalist      list all models and their capabilities (TOOLS/VISION/EMBED)")
                 print("  embedlist       list embedding models and verify they return vectors")
                 print("  backups         show the automatic backup store (_agent_backups/)")
@@ -3486,6 +3638,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 <label>Actions</label>
 <button id="btnReload" onclick="reload()">Reload Agent</button>
 <button id="btnClear" onclick="clearChat()">Clear Chat</button>
+<button id="btnDoctor" onclick="doctor()">Context Doctor</button>
 </div>
 <div class="sidebar-section">
 <label>Status</label>
@@ -3580,6 +3733,17 @@ const r = await api('/api/history');
 (r.messages || []).forEach(m => {
 if (m.role === 'user' || m.role === 'assistant') addMsg(m.role, m.content);
 });
+}
+async function doctor() {
+const r = await api('/api/doctor?model=' + encodeURIComponent(selectedModel || ''));
+if (r.error) { addMsg('error', r.error); return; }
+let text = 'Context doctor: model ctx ' + (r.model_context || 'unknown') +
+', RAM ' + (r.ram_gb || '?') + ' GB, effective num_ctx ' + r.effective_num_ctx +
+', suggested ' + r.suggested_num_ctx + ', tool schemas ~' +
+r.tool_schema_tokens_core + ' tokens (core) / ~' + r.tool_schema_tokens_all + ' (all).';
+(r.warnings || []).forEach(w => { text += '\n! ' + w; });
+if (!(r.warnings || []).length) text += '\nOK: context sizing looks sane.';
+addMsg('system', text);
 }
 async function stopAgent() {
 if (!generating) return;
@@ -3804,6 +3968,11 @@ class ChatHandler(BaseHTTPRequestHandler):
             })
         elif self.path == "/api/mode":
             self._write_json(200, {"mode": PERMISSION_MODE})
+        elif self.path.startswith("/api/doctor"):
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            model = (query.get("model") or [selected_model_name])[0]
+            self._write_json(200, context_doctor(model))
         elif self.path == "/api/history":
             self._write_json(200, {"messages": load_session()})
         elif self.path == "/api/status":
