@@ -33,6 +33,7 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -76,6 +77,162 @@ LOG_FILE = os.environ.get(
 SUMMARY_TRIGGER_CHARS = int(os.environ.get("AGENT_SUMMARY_TRIGGER_CHARS", "16000"))
 SUMMARY_KEEP_MESSAGES = int(os.environ.get("AGENT_SUMMARY_KEEP_MESSAGES", "12"))
 LAST_CHAT_STATS = {}
+
+
+class AgentInterrupted(Exception):
+    """Raised when the user stops the agent mid-turn (Esc+X or Ctrl+C).
+    Carries whatever partial answer had streamed so far."""
+
+    def __init__(self, partial=""):
+        super().__init__("interrupted by user")
+        self.partial = partial
+
+
+# Set by the key watcher when the user presses Esc then X. chat() and
+# run_command poll it so a stop lands within a fraction of a second,
+# even while the model is still thinking or a command is running.
+_INTERRUPT = threading.Event()
+_ACTIVE_RESP = None  # live Ollama response, so Esc+X can unblock readline()
+_ACTIVE_WATCHER = None  # CLI key watcher, paused during y/N confirmations
+
+
+def _request_interrupt():
+    """Esc+X: flag the stop and shut down the Ollama socket so a blocked
+    readline() returns immediately instead of waiting for the next token."""
+    _INTERRUPT.set()
+    resp = _ACTIVE_RESP
+    if resp is not None:
+        try:
+            resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+
+
+class EscXDetector:
+    """Detects Esc followed by X within a short window. Esc alone (or X
+    alone) does nothing, so an accidental Esc never stops the agent."""
+
+    def __init__(self, window=0.6):
+        self.window = window
+        self._esc_at = None
+
+    def feed(self, key, now=None):
+        now = time.monotonic() if now is None else now
+        if key == "\x1b":
+            self._esc_at = now
+            return False
+        if self._esc_at is not None:
+            within = (now - self._esc_at) <= self.window
+            self._esc_at = None
+            return within and key.lower() == "x"
+        return False
+
+
+class KeyWatcher:
+    """Watches the keyboard during a CLI turn for Esc+X.
+
+    Other keys typed while the agent works are buffered (type-ahead) and
+    handed back via stop() so they prefill the next prompt instead of
+    being lost.
+    """
+
+    def __init__(self, on_stop):
+        self.on_stop = on_stop
+        self.detector = EscXDetector()
+        self.buffer = []
+        self._stop = threading.Event()
+        self._paused = threading.Event()
+        self._thread = None
+
+    def feed_key(self, key):
+        if self.detector.feed(key):
+            self.on_stop()
+            return True
+        if key in ("\x08", "\x7f"):  # backspace
+            if self.buffer:
+                self.buffer.pop()
+        elif len(key) == 1 and key >= " ":
+            self.buffer.append(key)
+        return False
+
+    def start(self):
+        try:
+            if not sys.stdin.isatty():
+                return False
+        except Exception:
+            return False
+        target = self._run_windows if os.name == "nt" else self._run_posix
+        self._thread = threading.Thread(target=target, daemon=True)
+        self._thread.start()
+        return True
+
+    def pause(self):
+        """Stop consuming keys (e.g. while a y/N confirmation reads input)."""
+        self._paused.set()
+
+    def resume(self):
+        self._paused.clear()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=0.4)
+        return "".join(self.buffer)
+
+    def _run_windows(self):
+        import msvcrt
+        while not self._stop.is_set():
+            if self._paused.is_set():
+                time.sleep(0.02)
+            elif msvcrt.kbhit():
+                key = msvcrt.getwch()
+                if key in ("\x00", "\xe0"):  # special key prefix, swallow code
+                    if msvcrt.kbhit():
+                        msvcrt.getwch()
+                    continue
+                self.feed_key(key)
+            else:
+                time.sleep(0.02)
+
+    def _run_posix(self):
+        import select
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            while not self._stop.is_set():
+                if self._paused.is_set():
+                    time.sleep(0.02)
+                    continue
+                ready, _, _ = select.select([fd], [], [], 0.05)
+                if not ready:
+                    continue
+                key = os.read(fd, 1).decode("utf-8", errors="ignore")
+                if key == "\x1b":
+                    # Arrow/function keys arrive as Esc [ ... -- swallow the
+                    # whole sequence so it is not mistaken for Esc+X.
+                    ready, _, _ = select.select([fd], [], [], 0.05)
+                    if ready:
+                        nxt = os.read(fd, 1).decode("utf-8", errors="ignore")
+                        if nxt == "[":
+                            while True:
+                                ready, _, _ = select.select([fd], [], [], 0.05)
+                                if not ready:
+                                    break
+                                ch = os.read(fd, 1).decode("utf-8", errors="ignore")
+                                if ch.isalpha() or ch == "~":
+                                    break
+                            continue
+                        self.feed_key("\x1b")
+                        self.feed_key(nxt)
+                        continue
+                self.feed_key(key)
+        except Exception:
+            pass
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 _TOOL_HINTS = re.compile(
     r"\b(file|folder|director|read|write|edit|create|delete|remove|move|copy|"
@@ -252,7 +409,7 @@ def trim_messages(messages):
     chosen.reverse()
     return system + chosen
 
-def maybe_compact(messages, model):
+def maybe_compact(messages, model, notify=False):
     """Summarize old turns when history grows, keep the newest ones verbatim.
 
     Returns the (possibly shorter) message list. The summary is stored in
@@ -263,6 +420,8 @@ def maybe_compact(messages, model):
     total = sum(len(str(m.get("content") or "")) for m in body)
     if total < SUMMARY_TRIGGER_CHARS or len(body) <= SUMMARY_KEEP_MESSAGES:
         return messages
+    if notify:
+        print("  (compacting older history, one moment...)")
     old, recent = body[:-SUMMARY_KEEP_MESSAGES], body[-SUMMARY_KEEP_MESSAGES:]
     transcript = "\n".join(
         f"{m['role']}: {str(m.get('content') or '')[:1000]}" for m in old
@@ -283,6 +442,8 @@ def maybe_compact(messages, model):
             stream_to_stdout=False,
         )
         summary = str(reply.get("content") or "").strip()
+    except AgentInterrupted:
+        raise
     except Exception as e:
         log_event("summary_failed", error=str(e))
         return messages
@@ -679,11 +840,17 @@ def guard_plan(path):
 
 def confirm_destructive(what):
     """Ask the user to confirm a destructive action. Returns True if confirmed."""
+    watcher = _ACTIVE_WATCHER
+    if watcher:
+        watcher.pause()
     try:
         answer = input(f"  Model wants to {what}. Allow? [y/N]: ").strip().lower()
         return answer in ("y", "yes")
     except (EOFError, KeyboardInterrupt):
         return False
+    finally:
+        if watcher:
+            watcher.resume()
 
 
 # --- Tool registry ---
@@ -1429,15 +1596,52 @@ def tool_run_command(args):
         entry = _CMD_CACHE[cmd]
         entry["count"] += 1
         return f"[Already ran {entry['count']}x] Same command as before. Result: {entry['result'][:200]}..."
-    result = subprocess.run(
-        cmd,
-        shell=True,
-        capture_output=True,
-        text=True
+    try:
+        timeout_s = float(os.environ.get("AGENT_COMMAND_TIMEOUT", "300"))
+    except ValueError:
+        timeout_s = 300.0
+    proc = subprocess.Popen(
+        cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=(os.name != "nt"),
     )
-    output = result.stdout
-    if result.stderr:
-        output += f"\n[stderr] {result.stderr}"
+
+    def _kill_tree():
+        # Killing only the shell leaves the real command running (and the
+        # output pipe open), so kill the whole tree.
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                )
+            else:
+                os.killpg(os.getpgid(proc.pid), 9)
+        except Exception:
+            proc.kill()
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if _INTERRUPT.is_set():
+                _kill_tree()
+                stdout, stderr = proc.communicate()
+                partial = (stdout or "").strip()
+                return (
+                    "Interrupted by user (Esc+X). Command killed."
+                    + (f" Partial output:\n{partial[:2000]}" if partial else "")
+                )
+            if time.monotonic() > deadline:
+                _kill_tree()
+                proc.communicate()
+                return (
+                    f"Error: command timed out after {timeout_s:g}s and was killed. "
+                    "Run it in smaller steps, or raise AGENT_COMMAND_TIMEOUT."
+                )
+    output = stdout
+    if stderr:
+        output += f"\n[stderr] {stderr}"
     output = output.strip() if output else "(no output)"
     # Cache the result
     if len(_CMD_CACHE) >= _CMD_CACHE_MAX:
@@ -1658,7 +1862,7 @@ def _ocr_ollama_vision(path, model=None, exclude=None):
             "stream": False
         }).encode()
         req = urllib.request.Request(OLLAMA_URL, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read())
         text = data.get("message", {}).get("content", "").strip()
         if not text or "NO_TEXT_FOUND" in text.upper():
@@ -2398,10 +2602,17 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, 
     data = json.dumps(payload).encode()
     req = urllib.request.Request(OLLAMA_URL, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        resp = urllib.request.urlopen(req, timeout=None)
+        resp = urllib.request.urlopen(req, timeout=10)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         raise Exception(f"Ollama API error ({e.code}): {body[:500]}")
+    except urllib.error.URLError as e:
+        raise Exception(
+            f"Cannot reach Ollama at {OLLAMA_URL} ({e.reason}). "
+            "Is Ollama running? Start it, then try again."
+        )
+    global _ACTIVE_RESP
+    _ACTIVE_RESP = resp
 
     content_parts = []
     tool_calls = {}
@@ -2411,8 +2622,17 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, 
 
     try:
         while True:
-            raw_line = resp.readline()
+            if _INTERRUPT.is_set():
+                raise AgentInterrupted("".join(content_parts))
+            try:
+                raw_line = resp.readline()
+            except (ConnectionResetError, OSError):
+                if _INTERRUPT.is_set():
+                    raise AgentInterrupted("".join(content_parts))
+                raise
             if not raw_line:
+                if _INTERRUPT.is_set():
+                    raise AgentInterrupted("".join(content_parts))
                 break
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
@@ -2469,6 +2689,7 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, 
                 log_event("chat", **LAST_CHAT_STATS)
                 break
     finally:
+        _ACTIVE_RESP = None
         resp.close()
 
     result = {"role": "assistant", "content": "".join(content_parts)}
@@ -2500,7 +2721,7 @@ def main():
     # TOOLS was built at import time, before plugins registered themselves.
     global TOOLS
     TOOLS = build_tool_schemas()
-    global selected_model_name, instructions_file
+    global selected_model_name, instructions_file, _ACTIVE_WATCHER
     # Parse flags from the command line (--color / --no-color / --web).
     # Last flag wins; all flags are removed so none leak into positional
     # args. _ANSI_ENABLED is reset so the force flag applies to this session.
@@ -2551,7 +2772,8 @@ def main():
             print(f"{ANSI_BOLD}Tools:{ANSI_RESET} model does not support tool calling (text only)")
         if model_has_vision:
             print(f"{ANSI_BOLD}Vision:{ANSI_RESET} yes — use 'attach <image path>' to send images")
-        print(f"{ANSI_BOLD}Commands:{ANSI_RESET} 'quit', 'reload', 'ollamalist', 'embedlist', 'backups', 'colorcheck', 'attach <path>', 'clearattach', 'help'\n")
+        print(f"{ANSI_BOLD}Commands:{ANSI_RESET} 'quit', 'reload', 'ollamalist', 'embedlist', 'backups', 'colorcheck', 'attach <path>', 'clearattach', 'help'")
+        print(f"{ANSI_BOLD}Stop:{ANSI_RESET} press Esc then X (or Ctrl+C) to stop the agent mid-answer\n")
     else:
         print(f"Model: {model_name}")
         print(f"Instructions: {instructions_file}")
@@ -2561,7 +2783,8 @@ def main():
             print("Tools: model does not support tool calling (text only)")
         if model_has_vision:
             print("Vision: yes — use 'attach <image path>' to send images")
-        print("Commands: 'quit', 'reload', 'ollamalist', 'embedlist', 'backups', 'colorcheck', 'attach <path>', 'clearattach', 'help'\n")
+        print("Commands: 'quit', 'reload', 'ollamalist', 'embedlist', 'backups', 'colorcheck', 'attach <path>', 'clearattach', 'help'")
+        print("Stop: press Esc then X (or Ctrl+C) to stop the agent mid-answer\n")
     if _COLOR_FORCE is True:
         print("Colors: forced ON (--color)\n")
     elif _COLOR_FORCE is False:
@@ -2572,13 +2795,16 @@ def main():
         print(f"Restored {len(messages) - 1} message(s) from {SESSION_FILE} "
               f"(type 'clear' for a fresh chat)\n")
     pending_images = []
+    pending_typeahead = ""
 
     while True:
         try:
             if _colors_enabled():
-                user_input = input(f"{ANSI_GREEN}You:{ANSI_RESET} ").strip()
+                user_input = input(f"{ANSI_GREEN}You:{ANSI_RESET} {pending_typeahead}")
             else:
-                user_input = input("You: ").strip()
+                user_input = input(f"You: {pending_typeahead}")
+            user_input = (pending_typeahead + user_input).strip()
+            pending_typeahead = ""
         except (EOFError, KeyboardInterrupt):
             if _colors_enabled():
                 print(f"\n{ANSI_CYAN}Bye!{ANSI_RESET}")
@@ -2693,6 +2919,7 @@ def main():
                 print(f"  {ANSI_CYAN}attach <path>{ANSI_RESET}   attach an image (jpg/jpeg/png/gif/webp/bmp) to your next message")
                 print(f"  {ANSI_CYAN}attach{ANSI_RESET}          list pending attachments")
                 print(f"  {ANSI_CYAN}clearattach{ANSI_RESET}     remove pending attachments")
+                print(f"  {ANSI_CYAN}Esc then X{ANSI_RESET}      stop the agent mid-answer (Esc alone does nothing)")
             else:
                 print("Commands:")
                 print("  quit            exit the agent")
@@ -2704,6 +2931,7 @@ def main():
                 print("  attach <path>   attach an image (jpg/jpeg/png/gif/webp/bmp) to your next message")
                 print("  attach          list pending attachments")
                 print("  clearattach     remove pending attachments")
+                print("  Esc then X      stop the agent mid-answer (Esc alone does nothing)")
             print()
             continue
 
@@ -2771,153 +2999,177 @@ def main():
                 print("Usage: remember key = value\n")
             continue
 
-        # Normal user message
-        _PLANNED_FILES.clear()  # each user request gets a fresh plan scope
-        # Refresh facts/summary and compact old turns before they slow us down.
-        messages[0] = {"role": "system", "content": system_with_memory(system_prompt)}
-        messages = maybe_compact(messages, model_name)
-        user_msg = {"role": "user", "content": user_input}
-        if pending_images:
-            user_msg["images"] = [p["data"] for p in pending_images]
-            if _colors_enabled():
-                print(f"  {ANSI_YELLOW}[sending {len(pending_images)} attached image(s)]{ANSI_RESET}")
-            else:
-                print(f"  [sending {len(pending_images)} attached image(s)]")
-            pending_images.clear()
-        messages.append(user_msg)
-
-        total_start = time.monotonic()
-        tools_used = 0
-        user_msg_idx = len(messages) - 1  # Track user message position
-        tool_iterations = 0
-        MAX_TOOL_ITERATIONS = 40
-
-            # Tool loop: keep going until model gives a text reply
-        while True:
-            tool_iterations += 1
-            if tool_iterations > MAX_TOOL_ITERATIONS:
+        _INTERRUPT.clear()
+        watcher = KeyWatcher(_request_interrupt)
+        watcher.start()
+        _ACTIVE_WATCHER = watcher
+        try:
+            # Normal user message
+            _PLANNED_FILES.clear()  # each user request gets a fresh plan scope
+            # Refresh facts/summary and compact old turns before they slow us down.
+            messages[0] = {"role": "system", "content": system_with_memory(system_prompt)}
+            messages = maybe_compact(messages, model_name, notify=True)
+            user_msg = {"role": "user", "content": user_input}
+            if pending_images:
+                user_msg["images"] = [p["data"] for p in pending_images]
                 if _colors_enabled():
-                    print(f"\n  {ANSI_YELLOW}⚠ Reached max tool iterations ({MAX_TOOL_ITERATIONS}), stopping.{ANSI_RESET}\n")
+                    print(f"  {ANSI_YELLOW}[sending {len(pending_images)} attached image(s)]{ANSI_RESET}")
                 else:
-                    print(f"\nWarning: Reached max tool iterations ({MAX_TOOL_ITERATIONS}), stopping.\n")
-                break
+                    print(f"  [sending {len(pending_images)} attached image(s)]")
+                pending_images.clear()
+            messages.append(user_msg)
 
-            _thinking_stop = threading.Event()
-            _thinking_start = time.monotonic()
-            _thinking_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            def _thinking_tick():
-                i = 0
-                while not _thinking_stop.is_set():
-                    elapsed = time.monotonic() - _thinking_start
-                    m, s = divmod(int(elapsed), 60)
-                    frame = _thinking_frames[i % len(_thinking_frames)]
+            total_start = time.monotonic()
+            tools_used = 0
+            user_msg_idx = len(messages) - 1  # Track user message position
+            tool_iterations = 0
+            MAX_TOOL_ITERATIONS = 40
+
+                # Tool loop: keep going until model gives a text reply
+            while True:
+                if _INTERRUPT.is_set():
+                    raise AgentInterrupted()
+                tool_iterations += 1
+                if tool_iterations > MAX_TOOL_ITERATIONS:
                     if _colors_enabled():
-                        sys.stdout.write(f"\r  {ANSI_CYAN}{frame} Thinking... [{m:02d}:{s:02d}]{ANSI_RESET}  ")
+                        print(f"\n  {ANSI_YELLOW}⚠ Reached max tool iterations ({MAX_TOOL_ITERATIONS}), stopping.{ANSI_RESET}\n")
                     else:
-                        sys.stdout.write(f"\r  {frame} Thinking... [{m:02d}:{s:02d}]  ")
+                        print(f"\nWarning: Reached max tool iterations ({MAX_TOOL_ITERATIONS}), stopping.\n")
+                    save_session(messages)
+                    break
+
+                _thinking_stop = threading.Event()
+                _thinking_start = time.monotonic()
+                _thinking_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+                def _thinking_tick():
+                    i = 0
+                    while not _thinking_stop.is_set():
+                        elapsed = time.monotonic() - _thinking_start
+                        m, s = divmod(int(elapsed), 60)
+                        frame = _thinking_frames[i % len(_thinking_frames)]
+                        if _colors_enabled():
+                            sys.stdout.write(f"\r  {ANSI_CYAN}{frame} Thinking... [{m:02d}:{s:02d}]{ANSI_RESET}  ")
+                        else:
+                            sys.stdout.write(f"\r  {frame} Thinking... [{m:02d}:{s:02d}]  ")
+                        sys.stdout.flush()
+                        i += 1
+                        _thinking_stop.wait(0.08)
+                _thinking_thread = threading.Thread(target=_thinking_tick, daemon=True)
+                _thinking_thread.start()
+                _thinking_state = {"cleared": False}
+                def _stop_thinking():
+                    if _thinking_state["cleared"]:
+                        return
+                    _thinking_state["cleared"] = True
+                    _thinking_stop.set()
+                    _thinking_thread.join(timeout=0.5)
+                    sys.stdout.write("\r" + " " * 40 + "\r")
                     sys.stdout.flush()
-                    i += 1
-                    _thinking_stop.wait(0.08)
-            _thinking_thread = threading.Thread(target=_thinking_tick, daemon=True)
-            _thinking_thread.start()
 
-            try:
-                msg = chat(
-                    model_name,
-                    messages,
-                    # After a tool call, always keep tools available so the
-                    # model can continue; first round only if it looks needed.
-                    use_tools=use_tools and (tools_used > 0 or needs_tools(user_input)),
-                    on_start=_thinking_stop.set,
-                )
-            except Exception as e:
-                _thinking_stop.set()
-                _thinking_thread.join(timeout=0.5)
-                elapsed_think = time.monotonic() - _thinking_start
-                m, s = divmod(int(elapsed_think), 60)
-                if _colors_enabled():
-                    sys.stdout.write(f"\r  {ANSI_RED}✗{ANSI_RESET} Failed [{m:02d}:{s:02d}]{' ' * 30}\n")
-                    print(f"  {ANSI_RED}Error: {e}{ANSI_RESET}\n")
-                else:
-                    sys.stdout.write(f"\r  FAIL [{m:02d}:{s:02d}]\n")
-                    print(f"\nError: {e}\n")
-                # Preserve context: add error message so model can retry with smaller content
-                messages.append({"role": "assistant", "content": f"[API error: {e}]\nYour tool call was too large. Try again with smaller content — split large files into multiple smaller create_file/edit_file calls."})
-                break
-
-            _thinking_stop.set()
-            _thinking_thread.join(timeout=0.5)
-            elapsed_think = time.monotonic() - _thinking_start
-            m, s = divmod(int(elapsed_think), 60)
-            if _colors_enabled():
-                sys.stdout.write(f"\r  {ANSI_GREEN}✓{ANSI_RESET} {ANSI_CYAN}Done{ANSI_RESET} [{m:02d}:{s:02d}]{' ' * 30}\n")
-            else:
-                sys.stdout.write(f"\r  OK Done [{m:02d}:{s:02d}]\n")
-            sys.stdout.flush()
-
-            # If the model is going to call tools (loop continues), the image has
-            # been seen — drop it from history so later rounds don't re-upload
-            # the base64. Single-shot answers keep it so follow-up questions
-            # about the image still work.
-            if (
-                msg.get("tool_calls")
-                and user_msg_idx < len(messages)
-                and "images" in messages[user_msg_idx]
-            ):
-                del messages[user_msg_idx]["images"]
-
-            # Add the assistant message
-            messages.append(msg)
-
-            # If no tool calls, we're done
-            if not msg.get("tool_calls"):
-                total = time.monotonic() - total_start
-                print()  # newline after streaming output
-                if tools_used > 0:
-                    if _colors_enabled():
-                        print(f"  {ANSI_GREEN}✓ {tools_used} tool call(s), total {fmt_elapsed(total)}{ANSI_RESET}")
-                    else:
-                        print(f"  OK {tools_used} tool call(s), total {fmt_elapsed(total)}")
-                print()
-                if LAST_CHAT_STATS:
-                    stats = LAST_CHAT_STATS
-                    print(
-                        f"  [{stats.get('elapsed_s', '?')}s"
-                        f" prompt={stats.get('prompt_tokens') or stats.get('prompt_chars')} tok/chars"
-                        f" out={stats.get('output_tokens')} tok"
-                        f" {stats.get('tokens_per_s', '')} tok/s"
-                        f" tools={'yes' if stats.get('tools_sent') else 'no'}]\n"
+                try:
+                    msg = chat(
+                        model_name,
+                        messages,
+                        # After a tool call, always keep tools available so the
+                        # model can continue; first round only if it looks needed.
+                        use_tools=use_tools and (tools_used > 0 or needs_tools(user_input)),
+                        on_start=_stop_thinking,
                     )
-                save_session(messages)
-                break
+                except (AgentInterrupted, KeyboardInterrupt):
+                    _stop_thinking()
+                    raise
+                except Exception as e:
+                    _stop_thinking()
+                    elapsed_think = time.monotonic() - _thinking_start
+                    m, s = divmod(int(elapsed_think), 60)
+                    if _colors_enabled():
+                        sys.stdout.write(f"\r  {ANSI_RED}✗{ANSI_RESET} Failed [{m:02d}:{s:02d}]{' ' * 30}\n")
+                        print(f"  {ANSI_RED}Error: {e}{ANSI_RESET}\n")
+                    else:
+                        sys.stdout.write(f"\r  FAIL [{m:02d}:{s:02d}]\n")
+                        print(f"\nError: {e}\n")
+                    # Preserve context: add error message so model can retry with smaller content
+                    messages.append({"role": "assistant", "content": f"[API error: {e}]\nYour tool call was too large. Try again with smaller content — split large files into multiple smaller create_file/edit_file calls."})
+                    save_session(messages)
+                    break
 
-            # Execute each tool call
-            for tc in msg["tool_calls"]:
-                fn = tc["function"]
-                tool_name = fn["name"]
-                tool_args = fn["arguments"]
-                # Some Ollama models return arguments as a JSON string instead of a dict
-                if isinstance(tool_args, str):
-                    try:
-                        tool_args = json.loads(tool_args)
-                    except json.JSONDecodeError:
-                        result = "Error: tool arguments is an invalid JSON string"
-                        messages.append({"role": "tool", "content": result})
-                        continue
-                args_str = json.dumps(tool_args, ensure_ascii=False)
-                if len(args_str) > 100:
-                    args_str = args_str[:100] + "..."
-                if _colors_enabled():
-                    print(f"  {ANSI_CYAN}> {tool_name}({args_str}){ANSI_RESET}")
-                else:
-                    print(f"  > {tool_name}({args_str})")
-                t0 = time.monotonic()
-                result = exec_tool(tool_name, tool_args)
-                tool_time = time.monotonic() - t0
-                tools_used += 1
-                result = show_tool_result(tool_name, result, tool_time)
-                messages.append({"role": "tool", "content": result})
+                _stop_thinking()
 
+                # If the model is going to call tools (loop continues), the image has
+                # been seen — drop it from history so later rounds don't re-upload
+                # the base64. Single-shot answers keep it so follow-up questions
+                # about the image still work.
+                if (
+                    msg.get("tool_calls")
+                    and user_msg_idx < len(messages)
+                    and "images" in messages[user_msg_idx]
+                ):
+                    del messages[user_msg_idx]["images"]
+
+                # Add the assistant message
+                messages.append(msg)
+
+                # If no tool calls, we're done
+                if not msg.get("tool_calls"):
+                    total = time.monotonic() - total_start
+                    print()  # newline after streaming output
+                    if tools_used > 0:
+                        if _colors_enabled():
+                            print(f"  {ANSI_GREEN}✓ {tools_used} tool call(s), total {fmt_elapsed(total)}{ANSI_RESET}")
+                        else:
+                            print(f"  OK {tools_used} tool call(s), total {fmt_elapsed(total)}")
+                    print()
+                    if LAST_CHAT_STATS:
+                        stats = LAST_CHAT_STATS
+                        print(
+                            f"  [{stats.get('elapsed_s', '?')}s"
+                            f" prompt={stats.get('prompt_tokens') or stats.get('prompt_chars')} tok/chars"
+                            f" out={stats.get('output_tokens')} tok"
+                            f" {stats.get('tokens_per_s', '')} tok/s"
+                            f" tools={'yes' if stats.get('tools_sent') else 'no'}]\n"
+                        )
+                    save_session(messages)
+                    break
+
+                # Execute each tool call
+                for tc in msg["tool_calls"]:
+                    if _INTERRUPT.is_set():
+                        raise AgentInterrupted(msg.get("content", ""))
+                    fn = tc["function"]
+                    tool_name = fn["name"]
+                    tool_args = fn["arguments"]
+                    # Some Ollama models return arguments as a JSON string instead of a dict
+                    if isinstance(tool_args, str):
+                        try:
+                            tool_args = json.loads(tool_args)
+                        except json.JSONDecodeError:
+                            result = "Error: tool arguments is an invalid JSON string"
+                            messages.append({"role": "tool", "content": result})
+                            continue
+                    args_str = json.dumps(tool_args, ensure_ascii=False)
+                    if len(args_str) > 100:
+                        args_str = args_str[:100] + "..."
+                    if _colors_enabled():
+                        print(f"  {ANSI_CYAN}> {tool_name}({args_str}){ANSI_RESET}")
+                    else:
+                        print(f"  > {tool_name}({args_str})")
+                    t0 = time.monotonic()
+                    result = exec_tool(tool_name, tool_args)
+                    tool_time = time.monotonic() - t0
+                    tools_used += 1
+                    result = show_tool_result(tool_name, result, tool_time)
+                    messages.append({"role": "tool", "content": result})
+
+        except (AgentInterrupted, KeyboardInterrupt) as exc:
+            partial = getattr(exc, "partial", "")
+            print("\n  Stopped. Type your next message, or 'quit' to exit.\n")
+            if partial:
+                messages.append({"role": "assistant", "content": partial + "\n[stopped by user]"})
+            save_session(messages)
+        finally:
+            pending_typeahead = watcher.stop()
+            _ACTIVE_WATCHER = None
+            _INTERRUPT.clear()
 
 # --- Web UI ---
 

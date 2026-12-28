@@ -189,6 +189,14 @@ Tokens stream to the terminal as they arrive — no waiting for the full respons
 
 On API errors, context is preserved — the error message is added to the conversation so the model can retry, instead of losing the user's message.
 
+**Stopping the agent:** press **Esc then X** (Esc alone does nothing, so an
+accidental Esc is harmless), or Ctrl+C. It stops the current answer, tool
+loop or running command and returns to the prompt — the partial answer and
+the conversation are saved. Keys you type while the agent works are buffered
+and prefill your next prompt. Shell commands also have a timeout
+(`AGENT_COMMAND_TIMEOUT` seconds, default 300) so a hung command cannot
+freeze the agent forever.
+
 ## Plugin System
 
 ### Inline plugins (edit agent.py)

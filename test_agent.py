@@ -241,3 +241,79 @@ class TestGitHubPlugin(unittest.TestCase):
     def test_github_messages_activate_tools(self):
         self.assertTrue(agent.needs_tools("what issues are open on github?"))
         self.assertTrue(agent.needs_tools("show recent commits in my repo"))
+
+
+class TestEscX(unittest.TestCase):
+    def test_esc_then_x_stops(self):
+        d = agent.EscXDetector(window=0.6)
+        self.assertFalse(d.feed("\x1b", now=100.0))
+        self.assertTrue(d.feed("x", now=100.3))
+
+    def test_esc_alone_and_x_alone_do_nothing(self):
+        d = agent.EscXDetector(window=0.6)
+        self.assertFalse(d.feed("x", now=100.0))
+        self.assertFalse(d.feed("\x1b", now=100.0))
+        self.assertFalse(d.feed("x", now=101.0))  # too late
+        d2 = agent.EscXDetector(window=0.6)
+        d2.feed("\x1b", now=100.0)
+        self.assertFalse(d2.feed("a", now=100.2))  # wrong key resets
+        self.assertFalse(d2.feed("x", now=100.3))
+
+    def test_watcher_buffers_typeahead(self):
+        stopped = []
+        w = agent.KeyWatcher(lambda: stopped.append(True))
+        for key in "hello":
+            w.feed_key(key)
+        w.feed_key("\x7f")  # backspace
+        self.assertEqual("".join(w.buffer), "hell")
+        w.feed_key("\x1b")
+        self.assertTrue(w.feed_key("X"))
+        self.assertEqual(stopped, [True])
+        self.assertEqual("".join(w.buffer), "hell")  # Esc+X not buffered
+
+    def test_chat_interrupt_keeps_partial(self):
+        import io
+        import json as _json
+
+        lines = b"".join(
+            (_json.dumps(c) + "\n").encode()
+            for c in [{"message": {"content": "partial answer"}}]
+        )
+        original = agent.urllib.request.urlopen
+        agent.urllib.request.urlopen = lambda req, timeout=None: io.BytesIO(lines)
+        agent._INTERRUPT.clear()
+        try:
+            with self.assertRaises(agent.AgentInterrupted) as ctx:
+                agent.chat(
+                    "fake", [{"role": "user", "content": "hi"}],
+                    use_tools=False, stream_to_stdout=False,
+                    on_token=lambda delta: agent._INTERRUPT.set(),
+                )
+            self.assertEqual(ctx.exception.partial, "partial answer")
+        finally:
+            agent.urllib.request.urlopen = original
+            agent._INTERRUPT.clear()
+
+    def test_run_command_interrupt_and_timeout(self):
+        import sys as _sys
+        import threading as _threading
+        import time as _time
+
+        sleep_cmd = f'"{_sys.executable}" -c "import time; time.sleep(30)"'
+        agent._INTERRUPT.clear()
+        _threading.Timer(0.5, agent._INTERRUPT.set).start()
+        t0 = _time.monotonic()
+        result = agent.exec_tool("run_command", {"command": sleep_cmd})
+        self.assertIn("Interrupted by user", result)
+        self.assertLess(_time.monotonic() - t0, 10)
+        agent._INTERRUPT.clear()
+
+        os.environ["AGENT_COMMAND_TIMEOUT"] = "1"
+        try:
+            t0 = _time.monotonic()
+            result = agent.exec_tool(
+                "run_command", {"command": sleep_cmd + " # timeout-test"})
+            self.assertIn("timed out", result)
+            self.assertLess(_time.monotonic() - t0, 10)
+        finally:
+            del os.environ["AGENT_COMMAND_TIMEOUT"]
