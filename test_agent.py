@@ -254,6 +254,9 @@ class TestEscX(unittest.TestCase):
         self.assertFalse(d.feed("x", now=100.0))
         self.assertFalse(d.feed("\x1b", now=100.0))
         self.assertFalse(d.feed("x", now=101.0))  # too late
+        d3 = agent.EscXDetector()  # default window fits a deliberate press
+        self.assertFalse(d3.feed("\x1b", now=0.0))
+        self.assertTrue(d3.feed("x", now=1.2))
         d2 = agent.EscXDetector(window=0.6)
         d2.feed("\x1b", now=100.0)
         self.assertFalse(d2.feed("a", now=100.2))  # wrong key resets

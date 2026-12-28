@@ -117,7 +117,7 @@ class EscXDetector:
     """Detects Esc followed by X within a short window. Esc alone (or X
     alone) does nothing, so an accidental Esc never stops the agent."""
 
-    def __init__(self, window=0.6):
+    def __init__(self, window=1.5):  # two deliberate presses; 0.6 was too tight on Windows
         self.window = window
         self._esc_at = None
 
@@ -150,6 +150,9 @@ class KeyWatcher:
         self._thread = None
 
     def feed_key(self, key):
+        if key == "\x1b":
+            print("\n[Esc pressed - press X within 1.5s to stop]",
+                  file=sys.stderr, flush=True)
         if self.detector.feed(key):
             self.on_stop()
             return True
