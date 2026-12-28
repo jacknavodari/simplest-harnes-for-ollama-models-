@@ -40,9 +40,9 @@ Rules that follow from it:
   (`ohp` command) exists since 1.4.0 — remind him to re-run it when he
   reports behaviour that was already fixed.
 
-## Current state (2026-12-28, v1.5.3)
+## Current state (2026-12-28, v1.5.4)
 
-- **109 tools**, 41 automated tests passing (`python -m unittest`).
+- **111 tools**, 41 automated tests passing (`python -m unittest`).
 - Releases: 1.3.0 (memory/summaries, permission modes, auto-verify,
   context doctor, GitHub plugin, Esc+X, web streaming), 1.4.0 (tool
   pack to 94, global installer, CLI color), 1.4.1 (web folder picker,
@@ -104,6 +104,7 @@ big model reviews — both local).
 
 ## Session log (newest first, one line each)
 
+- 2026-12-28 — v1.5.4: Blood support (blood_check/guide, template, auto-verify).
 - 2026-12-28 — v1.5.3: steering (CLI !msg, web Steer button).
 - 2026-12-28 — v1.5.2: placeholder-attr false positive + stale command cache removed; calendar app had actually finished.
 - 2026-12-28 — plan guard no longer blocks: undeclared files auto-declared (Ionel: 'fix this plan guard forever').

@@ -6,6 +6,8 @@ _T = {
              "README.md": "# {name}\n\nOpen index.html in a browser.\n"},
  "cli-tool": {"main.py": '""" {name} """\n\ndef main():\n    print("hello from {name}")\n\nif __name__ == "__main__":\n    main()\n',
               "test_main.py": "import unittest\nimport main\n\nclass TestMain(unittest.TestCase):\n    def test_runs(self):\n        main.main()\n\nif __name__ == '__main__':\n    unittest.main()\n"},
+ "blood-app": {"main.blood": "// {name} - Blood (pre-alpha). Run blood_guide first, blood_check after edits.\n",
+               "README.md": "# {name}\n\nBlood app. Check: `blood check .`\n"},
  "python-lib": {"{name}.py": '""" {name} module. """\n',
                 "test_{name}.py": "import unittest\nimport {name}\n\nclass TestLib(unittest.TestCase):\n    def test_import(self):\n        self.assertTrue({name})\n"},
 }
@@ -15,7 +17,7 @@ def tool_list_templates(args):
     return "Templates: " + ", ".join(sorted(_T))
 
 @tool(name="create_from_template", description="Create a starter project skeleton (web-app, cli-tool, python-lib) in a new folder, then extend it in small steps.",
-      params={"template": {"type": "string", "description": "web-app | cli-tool | python-lib"},
+      params={"template": {"type": "string", "description": "web-app | cli-tool | python-lib | blood-app"},
               "name": {"type": "string", "description": "Project name / folder"}},
       required=["template", "name"])
 def tool_create_template(args):

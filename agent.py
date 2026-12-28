@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.5.3"
+__version__ = "1.5.4"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -353,6 +353,7 @@ _TOOL_GROUPS = {
         "git_log", "git_add", "git_commit", "run_tests", "look_at_page",
         "list_templates", "create_from_template", "schedule_add",
         "schedule_list", "schedule_remove", "speak", "transcribe_audio",
+        "blood_check", "blood_guide",
     },
     "utils": {
         "base64_codec", "color_convert", "hello", "lorem",
@@ -375,7 +376,7 @@ _GROUP_HINTS = {
         re.IGNORECASE),
     "system": re.compile(
         r"\b(clipboard|recycle|system|disk|drive|cpu|ram|memory usage|"
-        r"android|apk|python|path|environment|env|git|screenshot|template|schedul\w*|remind\w*|speak|voice|transcribe|run the tests|"
+        r"android|apk|python|path|environment|env|git|screenshot|template|schedul\w*|remind\w*|speak|voice|transcribe|blood|run the tests|"
         r"time|date|today|clock|ora|data de azi)\b",
         re.IGNORECASE),
     "utils": re.compile(
@@ -1164,6 +1165,8 @@ def detect_verify_command(cwd=None):
         return f'"{sys.executable}" -m unittest discover -q'
     if "package.json" in names:
         return "npm test --silent"
+    if any(n.endswith(".blood") for n in names):
+        return "blood check ."
     return None
 
 

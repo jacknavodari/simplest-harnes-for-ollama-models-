@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.4 — 2026-12-28
+
+- **Blood language support** (anomalyco/blood, agent-first systems
+  language, pre-alpha): `blood_check` (fast incremental compiler
+  check), `blood_guide` (language rules for the model to read first),
+  `blood-app` project template, and auto-verify runs `blood check .`
+  when a folder contains `.blood` files. Without Blood installed the
+  tools explain how to get it instead of crashing. 111 tools.
+
 ## 1.5.3 — 2026-12-28
 
 - **Steering**: redirect the agent mid-task without stopping it.
