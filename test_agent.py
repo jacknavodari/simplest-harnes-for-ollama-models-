@@ -424,3 +424,35 @@ class TestWebAudit(unittest.TestCase):
             self.assertEqual(server.server_address[0], "127.0.0.1")
         finally:
             agent.stop_web_server()
+
+
+class TestRelevantTools(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        agent.load_plugins()
+
+    def test_code_turn_sends_only_core(self):
+        names = agent.select_tool_names("fix the bug in agent.py and run tests")
+        self.assertIn("edit_file", names)
+        self.assertIn("run_command", names)
+        self.assertNotIn("github_repos", names)
+        self.assertNotIn("web_search", names)
+        self.assertLess(len(names), 20)
+
+    def test_github_turn_adds_github_group(self):
+        names = agent.select_tool_names("check github issues and push")
+        self.assertIn("github_issues", names)
+        self.assertIn("edit_file", names)  # core still there
+
+    def test_web_and_memory_groups(self):
+        self.assertIn("web_search",
+                      agent.select_tool_names("search the web for news"))
+        self.assertIn("remember_fact",
+                      agent.select_tool_names("remember this fact about me"))
+
+    def test_schema_payload_shrinks(self):
+        import json as _json
+
+        full = len(_json.dumps(agent.build_tool_schemas()))
+        subset = len(_json.dumps(agent.select_tools("fix agent.py")))
+        self.assertLess(subset, full // 2)

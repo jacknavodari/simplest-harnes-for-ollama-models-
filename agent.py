@@ -255,6 +255,89 @@ def needs_tools(text):
     return bool(_TOOL_HINTS.search(str(text or "")))
 
 
+# Relevant-tools-only: all 58 schemas are ~6,600 tokens, most of an 8k
+# context window, before the system prompt or history. Sending only the
+# groups a turn needs is faster (less prompt to process, more KV room for
+# code) and small local models pick the right tool more often from a short
+# list. Core coding tools always go; other groups join on keywords in the
+# current message plus recent user turns (so "now push it" keeps GitHub).
+# AGENT_ALL_TOOLS=1 restores the old send-everything behaviour.
+_CORE_TOOLS = {
+    "plan_edit", "read_file", "edit_file", "create_file", "append_file",
+    "insert_after", "diff_preview", "list_directory", "search_files",
+    "file_exists", "run_command", "restore_file",
+}
+_TOOL_GROUPS = {
+    "files": {
+        "delete_file", "delete_directory", "move_file", "copy_file",
+        "create_directory", "zip_create", "zip_extract", "file_hash",
+        "csv_preview", "json_format", "image_info", "ocr_image",
+    },
+    "web": {"web_search", "fetch_url", "download_url", "download_youtube"},
+    "memory": {
+        "remember_fact", "recall_facts", "forget_fact",
+        "get_embeddings", "cosine_similarity",
+    },
+    "system": {
+        "sys_info", "get_time", "timestamp", "clipboard_get",
+        "clipboard_set", "empty_recycle_bin",
+    },
+    "utils": {
+        "base64_codec", "color_convert", "hello", "lorem",
+        "password_gen", "uuid_gen",
+    },
+}
+_GROUP_HINTS = {
+    "files": re.compile(
+        r"\b(delete|remove|move|rename|copy|zip|unzip|archive|hash|checksum|"
+        r"csv|json|image|photo|picture|ocr|folder|directory|sterge|muta|"
+        r"copiaza|arhiv)\w*\b|\.(zip|csv|json|png|jpe?g|gif|pdf|docx|xlsx)\b",
+        re.IGNORECASE),
+    "web": re.compile(
+        r"\b(web|internet|online|url|website|site|download|youtube|search the|"
+        r"fetch|browse|cauta pe net|descarca)\b|https?://",
+        re.IGNORECASE),
+    "memory": re.compile(
+        r"\b(remember|recall|forget|memorize|memory|fact|tine minte|"
+        r"aminteste|uita)\b",
+        re.IGNORECASE),
+    "system": re.compile(
+        r"\b(clipboard|recycle|system|disk|drive|cpu|ram|memory usage|"
+        r"time|date|today|clock|ora|data de azi)\b",
+        re.IGNORECASE),
+    "utils": re.compile(
+        r"\b(base64|encode|decode|color|colour|password|uuid|guid|lorem|"
+        r"parola|culoare)\b",
+        re.IGNORECASE),
+    "github": re.compile(
+        r"\b(github|repo|repository|commit|push|pull request|pr|issue|"
+        r"branch|merge|fork)\b",
+        re.IGNORECASE),
+}
+
+
+def select_tool_names(text):
+    """Tool names to send for a turn whose context text is `text`."""
+    if os.environ.get("AGENT_ALL_TOOLS") == "1":
+        return set(TOOL_REGISTRY)
+    names = set(_CORE_TOOLS)
+    text = str(text or "")
+    for group, hint in _GROUP_HINTS.items():
+        if hint.search(text):
+            if group == "github":
+                names |= {n for n in TOOL_REGISTRY if n.startswith("github_")}
+            else:
+                names |= _TOOL_GROUPS[group]
+    return names & set(TOOL_REGISTRY)
+
+
+def select_tools(text):
+    """Tool schemas for this turn only (see select_tool_names)."""
+    names = select_tool_names(text)
+    return [t for t in build_tool_schemas()
+            if t["function"]["name"] in names]
+
+
 def load_session():
     """Conversation history saved by previous runs (user/assistant text)."""
     try:
@@ -2583,7 +2666,7 @@ def pick_model():
 TOOLS = build_tool_schemas()
 
 
-def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, on_token=None):
+def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, on_token=None, tools=None):
     """Send messages to Ollama and return the assistant message dict.
     If stream_to_stdout is True, print tokens as they arrive.
     on_start is called when the first chunk arrives (use to stop thinking animation).
@@ -2597,8 +2680,10 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, 
         "keep_alive": KEEP_ALIVE,
         "options": {"num_ctx": NUM_CTX},
     }
-    if use_tools and TOOLS:
-        payload["tools"] = TOOLS
+    if use_tools:
+        chosen = TOOLS if tools is None else tools
+        if chosen:
+            payload["tools"] = chosen
     data = json.dumps(payload).encode()
     req = urllib.request.Request(OLLAMA_URL, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -3069,6 +3154,10 @@ def main():
                     sys.stdout.flush()
 
                 try:
+                    recent_user = " ".join(
+                        str(m.get("content") or "")
+                        for m in messages[-6:] if m.get("role") == "user"
+                    )
                     msg = chat(
                         model_name,
                         messages,
@@ -3076,6 +3165,7 @@ def main():
                         # model can continue; first round only if it looks needed.
                         use_tools=use_tools and (tools_used > 0 or needs_tools(user_input)),
                         on_start=_stop_thinking,
+                        tools=select_tools(recent_user),
                     )
                 except (AgentInterrupted, KeyboardInterrupt):
                     _stop_thinking()
@@ -3610,9 +3700,15 @@ class ChatHandler(BaseHTTPRequestHandler):
             self._start_ndjson()
             try:
                 msgs = maybe_compact(msgs, model_name)
+                recent_user = " ".join(
+                    str(m.get("content") or "")
+                    for m in msgs[-6:] if m.get("role") == "user"
+                )
+                turn_tools = select_tools(recent_user)
                 msg = chat(
                     model_name, msgs,
                     use_tools=needs_tools(message),
+                    tools=turn_tools,
                     stream_to_stdout=False,
                     on_token=lambda delta: self._write_event(
                         {"type": "token", "content": delta}
@@ -3652,6 +3748,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                         msgs.append({"role": "tool", "content": tresult})
                     msg = chat(
                         model_name, msgs, use_tools=True, stream_to_stdout=False,
+                        tools=turn_tools,
                         on_token=lambda delta: self._write_event(
                             {"type": "token", "content": delta}
                         ),

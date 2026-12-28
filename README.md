@@ -320,3 +320,13 @@ The harness sends tools to all models regardless of Ollama's capability reportin
 ## Tool Count: 58
 
 34 built-in + 24 plugin tools (12 plugin files) = 58 tools total
+
+
+## Relevant tools only
+
+Each turn sends Ollama only the tool schemas it probably needs (core coding
+tools always; GitHub/web/memory/system/utils groups join on keywords), not
+all 58. That cuts schema overhead from ~6,600 tokens to ~1,500 on a typical
+coding turn — faster prompt processing and more context left for code,
+which matters most on small local models. Set `AGENT_ALL_TOOLS=1` to send
+every tool every turn.
