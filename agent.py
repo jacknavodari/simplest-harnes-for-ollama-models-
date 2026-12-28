@@ -3967,6 +3967,12 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 <select id="modelSelect"><option>Loading...</option></select>
 </div>
 <div class="sidebar-section">
+<label>Working folder</label>
+<div id="folderPath" style="font-size:12px;color:#9fd;word-break:break-all;">...</div>
+<input id="folderInput" type="text" placeholder="C:\path\to\your\app" style="width:100%;margin-top:6px;">
+<button id="btnFolder" onclick="changeFolder()">Open this folder</button>
+</div>
+<div class="sidebar-section">
 <label>Permission mode</label>
 <select id="modeSelect">
 <option value="auto">auto (only destructive asks)</option>
@@ -4069,6 +4075,7 @@ el.innerHTML = tools.map(t => '<div>' + esc(t.name) + '</div>').join('');
 async function reload() {
 const r = await apiPost('/api/reload', {});
 if (r.error) { addMsg('error', r.error); return; }
+await loadFolder();
 await loadModels();
 warmUp();
 await loadTools();
@@ -4096,6 +4103,23 @@ if (!generating) return;
 await apiPost('/api/stop', {});
 }
 
+async function loadFolder() {
+const r = await api('/api/folder');
+if (r.folder) {
+document.getElementById('folderPath').textContent = r.folder;
+document.getElementById('folderInput').value = r.folder;
+}
+}
+async function changeFolder() {
+const path = document.getElementById('folderInput').value.trim();
+if (!path) return;
+const r = await apiPost('/api/folder', {path: path});
+if (r.error) { addMsg('error', r.error); return; }
+document.getElementById('folderPath').textContent = r.folder;
+document.getElementById('messages').innerHTML = '';
+addMsg('system', 'Working folder: ' + r.folder);
+await loadHistory();
+}
 async function clearChat() {
 const r = await apiPost('/api/clear', {});
 if (r.error) { addMsg('error', r.error); return; }
@@ -4338,6 +4362,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             })
         elif self.path == "/api/mode":
             self._write_json(200, {"mode": PERMISSION_MODE})
+        elif self.path == "/api/folder":
+            self._write_json(200, {"folder": os.getcwd()})
         elif self.path.startswith("/api/doctor"):
             query = urllib.parse.parse_qs(
                 urllib.parse.urlparse(self.path).query)
@@ -4351,6 +4377,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 "busy": _CHAT_LOCK.locked(),
                 "model": selected_model_name,
                 "mode": PERMISSION_MODE,
+                "folder": os.getcwd(),
             })
         else:
             self._write_json(404, {"error": "Not found"})
@@ -4363,6 +4390,16 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self._write_json(200, {"mode": mode})
             else:
                 self._write_json(400, {"error": "mode must be plan, ask or auto"})
+        elif self.path == "/api/folder":
+            if _CHAT_LOCK.locked():
+                self._write_json(409, {"error": "Agent is busy -- stop it first (Esc+X)."})
+                return
+            dest = _apply_workdir(self._read_body().get("path") or "")
+            if dest is None:
+                self._write_json(400, {"error": "Folder not found. Paste the full path, e.g. C:\\Users\\you\\myapp"})
+            else:
+                _PLANNED_FILES.clear()
+                self._write_json(200, {"folder": dest})
         elif self.path == "/api/warmup":
             model = self._read_body().get("model") or selected_model_name
             self._write_json(200, warm_up_model(model))
