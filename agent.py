@@ -299,7 +299,7 @@ _TOOL_GROUPS = {
         "create_directory", "zip_create", "zip_extract", "file_hash",
         "csv_preview", "json_format", "image_info", "ocr_image",
     },
-    "web": {"web_search", "fetch_url", "download_url", "download_youtube"},
+    "web": {"web_search", "web_research", "fetch_url", "download_url", "download_youtube"},
     "memory": {
         "remember_fact", "recall_facts", "forget_fact",
         "get_embeddings", "cosine_similarity",
@@ -321,7 +321,7 @@ _GROUP_HINTS = {
         re.IGNORECASE),
     "web": re.compile(
         r"\b(web|internet|online|url|website|site|download|youtube|search the|"
-        r"fetch|browse|cauta pe net|descarca)\b|https?://",
+        r"fetch|browse|research|cauta pe net|descarca)\b|https?://",
         re.IGNORECASE),
     "memory": re.compile(
         r"\b(remember|recall|forget|memorize|memory|fact|tine minte|"
