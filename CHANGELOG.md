@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.5 — 2026-12-28
+
+- **Context overflow fixed**: default num_ctx is now `auto` (sized by
+  RAM + model, was pinned 8192), history budget is derived from the
+  actual context window, and a context-full 400 auto-retries with
+  trimmed history instead of failing the turn.
+
 ## 1.5.4 — 2026-12-28
 
 - **Blood language support** (anomalyco/blood, agent-first systems

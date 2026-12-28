@@ -549,11 +549,14 @@ class TestContextDoctor(unittest.TestCase):
         original_ram = agent.system_ram_gb
         agent.model_context_length = lambda model: 131072
         agent.system_ram_gb = lambda: 32.0
+        original_num_ctx = agent.NUM_CTX
+        agent.NUM_CTX = 8192  # pinned small: doctor should warn
         try:
             report = agent.context_doctor("big-model")
         finally:
             agent.model_context_length = original_ctx
             agent.system_ram_gb = original_ram
+            agent.NUM_CTX = original_num_ctx
         self.assertEqual(report["suggested_num_ctx"], 32768)
         self.assertTrue(any("below the suggested" in w
                             for w in report["warnings"]))

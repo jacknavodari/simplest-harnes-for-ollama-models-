@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.5.4"
+__version__ = "1.5.5"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -70,7 +70,7 @@ except ValueError:
 # AGENT_TOOLS_MODE: auto = send tool schemas only when the message looks
 #   like it needs tools (much faster for plain chat); always / never.
 # AGENT_SESSION_FILE: where conversation history is saved between runs.
-_NUM_CTX_RAW = os.environ.get("AGENT_NUM_CTX", "8192").strip().lower()
+_NUM_CTX_RAW = os.environ.get("AGENT_NUM_CTX", "auto").strip().lower()
 NUM_CTX = None if _NUM_CTX_RAW == "auto" else int(_NUM_CTX_RAW)
 KEEP_ALIVE = os.environ.get("AGENT_KEEP_ALIVE", "30m")
 TOOLS_MODE = os.environ.get("AGENT_TOOLS_MODE", "auto").strip().lower()
@@ -556,19 +556,28 @@ def log_event(event, **fields):
         pass
 
 
-def trim_messages(messages):
+def trim_messages(messages, model=None, budget_scale=1.0):
     """Copy of messages that fits the history budget: system prompt plus the
-    newest turns. Old tool output is truncated first, it is the bulkiest."""
+    newest turns. Old tool output is truncated first, it is the bulkiest.
+    Budget is derived from the actual num_ctx: history + system + tool
+    schemas + output must fit, or Ollama 400s (2026-12-28 calendar)."""
     if not messages:
         return []
     system = [messages[0]] if messages[0].get("role") == "system" else []
     rest = messages[len(system):]
+    try:
+        ctx = effective_num_ctx(model)
+    except Exception:
+        ctx = 8192
+    # ~4 chars/token; reserve ~45% for system+schemas+output
+    budget = int(min(HISTORY_CHARS, ctx * 2.2) * budget_scale)
+    budget = max(3000, budget)
     chosen, used = [], 0
     for message in reversed(rest):
         content = str(message.get("content") or "")
         if message.get("role") == "tool" and len(content) > 1500:
             content = content[:1500] + "\n[tool output trimmed]"
-        room = HISTORY_CHARS - used
+        room = budget - used
         if room <= 0 or len(chosen) >= HISTORY_MESSAGES:
             break
         if len(content) > room:
@@ -3254,7 +3263,16 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True,
     try:
         return _chat_once(model, messages, use_tools, stream_to_stdout,
                           on_start, on_token, tools)
-    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+    except Exception as e:
+        if "longer than the context" in str(e) or "context length" in str(e):
+            print("\n[context full - trimming history and retrying...]",
+                  file=sys.stderr, flush=True)
+            short = trim_messages(messages, model, budget_scale=0.35)
+            return _chat_once(model, short, use_tools, stream_to_stdout,
+                              on_start, on_token, tools)
+        if not isinstance(e, (ConnectionResetError, ConnectionAbortedError,
+                              BrokenPipeError)):
+            raise
         if _INTERRUPT.is_set():
             raise
         print("\n[Ollama dropped the connection - retrying once...]",
@@ -3281,7 +3299,7 @@ def _chat_once(model, messages, use_tools=True, stream_to_stdout=True, on_start=
     If use_tools is False, omit tools from the request."""
     payload = {
         "model": model,
-        "messages": trim_messages(messages),
+        "messages": trim_messages(messages, model),
         "stream": True,
         "keep_alive": KEEP_ALIVE,
         "options": {**model_profile(model),
