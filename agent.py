@@ -1079,6 +1079,30 @@ def detect_verify_command(cwd=None):
     return None
 
 
+def verify_cwd_for(edited_paths):
+    """Tests should run where the app actually is: if edits landed in a
+    subfolder with its own tests/package.json, verify there, not in the
+    folder ohp was launched from."""
+    cwd = os.getcwd()
+    dirs = []
+    for path in edited_paths or []:
+        if not path:
+            continue
+        d = os.path.dirname(os.path.abspath(str(path)))
+        while True:
+            dirs.append(d)
+            if os.path.normcase(d) == os.path.normcase(cwd):
+                break
+            parent = os.path.dirname(d)
+            if parent == d or not d.startswith(cwd):
+                break
+            d = parent
+    for d in dirs:  # deepest first (edit dir, then parents up to cwd)
+        if detect_verify_command(d):
+            return d
+    return cwd
+
+
 def run_verify(cwd=None):
     """Run the verify command; return (ok, report) or None if disabled/none."""
     if os.environ.get("AGENT_AUTO_VERIFY") == "0":
@@ -3482,6 +3506,7 @@ def main():
             total_start = time.monotonic()
             tools_used = 0
             edits_made = 0
+            edited_paths = []
             verify_done = False
             user_msg_idx = len(messages) - 1  # Track user message position
             tool_iterations = 0
@@ -3581,7 +3606,7 @@ def main():
                 # round with the output instead of trusting it.
                 if not msg.get("tool_calls") and edits_made and not verify_done:
                     verify_done = True
-                    result = run_verify()
+                    result = run_verify(verify_cwd_for(edited_paths))
                     if result is not None:
                         ok, report = result
                         print(f"\n  {report.splitlines()[0]}")
@@ -3641,6 +3666,8 @@ def main():
                     tools_used += 1
                     if tool_name in _EDIT_TOOLS and not result.startswith("Error"):
                         edits_made += 1
+                        edited_paths.append(
+                            tool_args.get("path") or tool_args.get("destination"))
                     result = show_tool_result(tool_name, result, tool_time)
                     messages.append({"role": "tool", "content": result})
 
@@ -4167,6 +4194,7 @@ class ChatHandler(BaseHTTPRequestHandler):
 
                 iters = 0
                 edits_made = 0
+                edited_paths = []
                 verify_done = False
                 while iters < 40 and (tool_calls_raw or (edits_made and not verify_done)):
                     iters += 1
@@ -4188,6 +4216,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                             tresult = str(tresult)
                         if tname in _EDIT_TOOLS and not tresult.startswith("Error"):
                             edits_made += 1
+                            edited_paths.append(
+                                (targs or {}).get("path") or (targs or {}).get("destination"))
                         tool_results.append({"name": tname, "result": tresult[:1000]})
                         self._write_event(
                             {"type": "tool", "name": tname, "result": tresult[:1000]}
@@ -4208,7 +4238,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                     tool_calls_raw = msg.get("tool_calls", [])
                     if not tool_calls_raw and edits_made and not verify_done:
                         verify_done = True
-                        result = run_verify()
+                        result = run_verify(verify_cwd_for(edited_paths))
                         if result is not None:
                             ok, report = result
                             self._write_event(
