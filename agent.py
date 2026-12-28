@@ -265,6 +265,9 @@ _TOOL_HINTS = re.compile(
     r"rename|list|open|run|execute|command|shell|powershell|search|find|grep|"
     r"download|upload|zip|unzip|clipboard|hash|ocr|image|photo|attach|backup|"
     r"restore|embed|youtube|url|website|web|internet|time|date|today|now|"
+    r"make|build|app|application|game|html|page|site|continue|finish|complete|"
+    r"add|fix|change|update|improve|generate|write|implement|develop|"
+    r"fa|creeaza|construieste|continua|termina|adauga|repara|modifica|"
     r"script|code|program|install|process|kill|disk|drive|remember|forget|memorize|github|repo|repository|commit|issue|pull request|branch|merge)\b"
     r"|https?://|\.[a-z0-9]{1,5}\b|[a-z]:\\\\",
     re.IGNORECASE,
@@ -278,6 +281,8 @@ def needs_tools(text):
         return True
     if TOOLS_MODE == "never":
         return False
+    if _PLANNED_FILES:
+        return True  # mid-task: "continue" must keep tools available
     return bool(_TOOL_HINTS.search(str(text or "")))
 
 
@@ -3657,7 +3662,11 @@ def main():
         _ACTIVE_WATCHER = watcher
         try:
             # Normal user message
-            _PLANNED_FILES.clear()  # each user request gets a fresh plan scope
+            # Fresh plan scope per request - except "continue", which
+            # must keep the plan (and tools) from the unfinished task.
+            if not re.search(r"\b(continue|continua|finish|termina|go on)\b",
+                             user_input, re.IGNORECASE):
+                _PLANNED_FILES.clear()
             # Refresh facts/summary and compact old turns before they slow us down.
             messages[0] = {"role": "system", "content": system_with_memory(system_prompt)}
             messages = maybe_compact(messages, model_name, notify=True)
