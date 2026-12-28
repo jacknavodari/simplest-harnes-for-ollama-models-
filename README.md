@@ -1,7 +1,7 @@
 # Ollama Agent (Windows)
 
 A feature-rich harness that reads AGENT.md as instructions and runs an Ollama chat loop.
-Supports **tool calling** (42 tools), **vision models**, **embeddings**, **web search**, **YouTube downloads**, and a **web UI**.
+Supports **tool calling** (58 tools), **vision models**, **embeddings**, **web search**, **YouTube downloads**, and a **web UI**.
 
 ## Setup
 
@@ -238,6 +238,32 @@ def tool_hello(args):
 | `hash_text` | hash text with various algorithms |
 | `uuid_gen` | generate UUIDs |
 | `password_gen` | generate secure passwords |
+| `github` | GitHub repos, commits, issues, PRs, code search, branches, file writes, merges (13 tools) |
+
+### GitHub plugin setup
+
+Read tools (`github_repos`, `github_commits`, `github_issues`,
+`github_pull_requests`, `github_read_file`) work on public repositories
+with no token. Write tools (`github_create_issue`, `github_comment`,
+`github_update_issue`, `github_create_branch`, `github_write_file`,
+`github_create_pull_request`, `github_merge_pull_request`) and code search
+need a token:
+
+1. On GitHub: Settings > Developer settings > Fine-grained tokens.
+   Limit it to the repositories OHP may touch, with **Contents**,
+   **Issues** and **Pull requests** set to read/write.
+2. Set it as an environment variable (never commit it, never paste it in chat):
+
+```bat
+setx GITHUB_TOKEN your_token_here
+```
+
+3. Restart OHP. Optionally set `GITHUB_OWNER` to change the default owner
+   used when you give only a repository name.
+
+Every write is confirmation-gated: without `confirm=true` the tool only
+returns a preview of what it would do, so the model must show you the
+action and get your explicit approval first.
 
 ## Web UI
 
@@ -278,6 +304,6 @@ The harness sends tools to all models regardless of Ollama's capability reportin
 - `_agent_backups/` — automatic backups
 - `.embed_cache.json` — embedding model cache
 
-## Tool Count: 42
+## Tool Count: 58
 
-31 built-in + 11 plugins = 42 tools total
+34 built-in + 24 plugin tools (12 plugin files) = 58 tools total

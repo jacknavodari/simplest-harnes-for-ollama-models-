@@ -82,7 +82,7 @@ _TOOL_HINTS = re.compile(
     r"rename|list|open|run|execute|command|shell|powershell|search|find|grep|"
     r"download|upload|zip|unzip|clipboard|hash|ocr|image|photo|attach|backup|"
     r"restore|embed|youtube|url|website|web|internet|time|date|today|now|"
-    r"script|code|program|install|process|kill|disk|drive|remember|forget|memorize)\b"
+    r"script|code|program|install|process|kill|disk|drive|remember|forget|memorize|github|repo|repository|commit|issue|pull request|branch|merge)\b"
     r"|https?://|\.[a-z0-9]{1,5}\b|[a-z]:\\\\",
     re.IGNORECASE,
 )

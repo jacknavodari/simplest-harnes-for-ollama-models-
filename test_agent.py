@@ -165,3 +165,79 @@ class TestWebStreaming(unittest.TestCase):
     def test_web_ui_reads_stream(self):
         self.assertIn("getReader()", agent.WEB_HTML)
         self.assertIn("ev.type === 'token'", agent.WEB_HTML)
+
+
+def _load_github_plugin():
+    import importlib.util
+
+    registry = {}
+
+    def fake_tool(name, description, params, required=None):
+        def decorator(fn):
+            registry[name] = fn
+            return fn
+        return decorator
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "github.py")
+    spec = importlib.util.spec_from_file_location("github_plugin", path)
+    mod = importlib.util.module_from_spec(spec)
+    mod.__dict__["tool"] = fake_tool
+    spec.loader.exec_module(mod)
+    return mod, registry
+
+
+class TestGitHubPlugin(unittest.TestCase):
+    def setUp(self):
+        self.mod, self.tools = _load_github_plugin()
+        self.calls = []
+
+        def fake_api(method, path, body=None, write=False):
+            self.calls.append((method, path, body, write))
+            if path.endswith("/issues") and method == "POST":
+                return {"number": 7, "html_url": "https://github.com/x/y/issues/7"}, None
+            if "/contents/" in path and method == "GET":
+                return {"sha": "abc123"}, None
+            if "/contents/" in path and method == "PUT":
+                return {"commit": {"sha": "deadbeefcafe", "html_url": "https://github.com/x/y/commit/deadbee"}}, None
+            return {}, None
+
+        self.mod._api = fake_api
+
+    def test_all_tools_registered(self):
+        self.assertEqual(len(self.tools), 13)
+        for name in ("github_repos", "github_commits", "github_issues",
+                     "github_pull_requests", "github_read_file",
+                     "github_search_code", "github_create_issue",
+                     "github_comment", "github_update_issue",
+                     "github_create_branch", "github_write_file",
+                     "github_create_pull_request", "github_merge_pull_request"):
+            self.assertIn(name, self.tools)
+
+    def test_write_without_confirm_does_nothing(self):
+        result = self.tools["github_create_issue"](
+            {"repo": "x/y", "title": "Bug"})
+        self.assertIn("NOT DONE", result)
+        self.assertEqual(self.calls, [])
+
+    def test_write_with_confirm_calls_api(self):
+        result = self.tools["github_create_issue"](
+            {"repo": "y", "title": "Bug", "confirm": True})
+        self.assertIn("#7", result)
+        method, path, body, write = self.calls[0]
+        self.assertEqual((method, write), ("POST", True))
+        self.assertIn("/repos/jacknavodari/y/issues", path)
+
+    def test_write_file_updates_existing_with_sha(self):
+        result = self.tools["github_write_file"]({
+            "repo": "x/y", "path": "a.txt", "content": "hi",
+            "message": "update", "confirm": True})
+        self.assertIn("deadbee", result)
+        put = [c for c in self.calls if c[0] == "PUT"][0]
+        self.assertEqual(put[2]["sha"], "abc123")
+
+    def test_bad_repo_rejected(self):
+        self.assertIn("Error", self.tools["github_commits"]({"repo": "a/b/c"}))
+
+    def test_github_messages_activate_tools(self):
+        self.assertTrue(agent.needs_tools("what issues are open on github?"))
+        self.assertTrue(agent.needs_tools("show recent commits in my repo"))
