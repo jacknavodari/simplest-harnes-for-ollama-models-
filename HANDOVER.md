@@ -63,6 +63,13 @@ Rules that follow from it:
   ~10 tok/s on his PC. Prompt ~1,850 tokens for plain chat.
 - GitHub writes from OHP need `GITHUB_TOKEN` on his PC (fine-grained,
   selected repos). Unconfirmed whether he set it.
+- **Release rule (Ionel, 2026-12-28, after defective 1.5.0):** never
+  ship a version whose headline fix landed after the tag; every fix
+  that changes behaviour bumps the version in the same push, and the
+  exact user flow that failed gets an end-to-end simulated test
+  (create -> edit without plan -> insert -> early-stop guard) before
+  any release. He runs an extracted ZIP copy, so banner version is
+  the only truth about what he has.
 - The auto-release workflow (`.github/workflows/release.yml`) could
   not be pushed (GitHub App lacks workflow permission); releases are
   published manually via the website. Bump `VERSION`, `CHANGELOG.md`
