@@ -317,7 +317,7 @@ _TOOL_GROUPS = {
         "sys_info", "get_time", "timestamp", "clipboard_get",
         "clipboard_set", "empty_recycle_bin", "find_python", "fix_path",
         "fix_python_path", "check_command", "fix_env", "android",
-        "python_exec",
+        "python_exec", "run_snippet_task",
     },
     "utils": {
         "base64_codec", "color_convert", "hello", "lorem",
@@ -1032,6 +1032,7 @@ _MUTATING_TOOLS = {
     "pdf_extract_pages", "pdf_rotate", "torrent_download",
     "browser_click", "browser_fill", "browser_screenshot",
     "fix_path", "fix_python_path", "fix_env", "book_to_skill",
+    "run_snippet_task",
 }
 _READONLY_CMD = re.compile(
     r"^\s*(git\s+(status|diff|log|show|branch|remote)|ls|dir|pwd|cd|"
