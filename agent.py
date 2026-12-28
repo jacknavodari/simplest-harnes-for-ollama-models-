@@ -1236,6 +1236,12 @@ def unfinished_work(content, edits_made, edited_paths=None):
                 return f"{os.path.basename(str(path))} has no closing </html> yet"
             if low.count("<script") > low.count("</script>"):
                 return f"{os.path.basename(str(path))} has an unclosed <script> block"
+            if re.search(r"<script[^>]*>\s*</script>", low):
+                return f"{os.path.basename(str(path))} has an EMPTY <script> - the app logic is not written yet"
+            if re.search(r"<style[^>]*>\s*</style>", low):
+                return f"{os.path.basename(str(path))} has an EMPTY <style> - no CSS written yet"
+            if "<script" not in low and "<body" in low:
+                return f"{os.path.basename(str(path))} has no <script> at all - an app needs its JavaScript"
         if re.search(r"\b(TODO|FIXME|placeholder|lorem ipsum)\b", text, re.I):
             return f"{os.path.basename(str(path))} still contains placeholder/TODO content"
     if edits_made and _UNFINISHED_RE.search(content or ""):
@@ -1248,7 +1254,9 @@ def _continue_nudge(reason):
             "Continue NOW with tool calls - do not describe what you "
             "will do, do it. Finish the whole task in this turn: every "
             "planned file created, no placeholders, and run the app or "
-            "its tests to prove it works before your final message.")
+            "its tests to prove it works before your final message. "
+            "Write ONE section per tool call, max ~120 lines, using "
+            "insert_before/append_file - never one giant file write.")
 
 
 def exec_tool(name, args):
@@ -3950,11 +3958,11 @@ def main():
                             })
                             continue
                 # Completion guard: half an app is not done.
-                if not msg.get("tool_calls") and continue_nudges < 3:
+                if not msg.get("tool_calls") and continue_nudges < 8:
                     reason = unfinished_work(msg.get("content"), edits_made, edited_paths)
                     if reason:
                         continue_nudges += 1
-                        print("\n  " + _c(f"[not finished: {reason} - pushing the model to continue {continue_nudges}/3]", ANSI_YELLOW))
+                        print("\n  " + _c(f"[not finished: {reason} - pushing the model to continue {continue_nudges}/8]", ANSI_YELLOW))
                         messages.append({"role": "user",
                                          "content": _continue_nudge(reason)})
                         continue
@@ -4663,7 +4671,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 verify_done = False
                 continue_nudges = 0
                 while iters < 80 and (tool_calls_raw or (edits_made and not verify_done)
-                                      or (continue_nudges < 3 and unfinished_work(content, edits_made, edited_paths))):
+                                      or (continue_nudges < 8 and unfinished_work(content, edits_made, edited_paths))):
                     iters += 1
                     # Assistant tool-call message must come BEFORE tool results.
                     msgs.append({"role": "assistant", "content": content, "tool_calls": tool_calls_raw})
@@ -4728,13 +4736,13 @@ class ChatHandler(BaseHTTPRequestHandler):
                                 tool_calls_raw = msg.get("tool_calls", [])
 
                 # Completion guard (web): same push-back as the CLI.
-                while continue_nudges < 3 and not tool_calls_raw:
+                while continue_nudges < 8 and not tool_calls_raw:
                     reason = unfinished_work(content, edits_made, edited_paths)
                     if not reason:
                         break
                     continue_nudges += 1
                     self._write_event({"type": "verify",
-                                       "content": f"Not finished: {reason} - continuing ({continue_nudges}/3)"})
+                                       "content": f"Not finished: {reason} - continuing ({continue_nudges}/8)"})
                     msgs.append({"role": "assistant", "content": content})
                     msgs.append({"role": "user", "content": _continue_nudge(reason)})
                     msg = chat(model_name, msgs, use_tools=True,
