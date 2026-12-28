@@ -63,6 +63,14 @@ Rules that follow from it:
   ~10 tok/s on his PC. Prompt ~1,850 tokens for plain chat.
 - GitHub writes from OHP need `GITHUB_TOKEN` on his PC (fine-grained,
   selected repos). Unconfirmed whether he set it.
+- **Verify always (Ionel, 2026-12-28):** "you never verify what you
+  do. now always from now also verify no matter the time you waste
+  i want only working things, small steps but ok steps." Before ANY
+  release: run `python -m unittest` AND `python verify_e2e.py`
+  (simulates his exact flows: calendar build without plan_edit,
+  empty args, early stop, placeholder attr, steering, queue, context
+  trim, Blood). Add a step to verify_e2e.py for every new feature
+  and every bug he reports. Report the PASS lines, not just "done".
 - **Release rule (Ionel, 2026-12-28, after defective 1.5.0):** never
   ship a version whose headline fix landed after the tag; every fix
   that changes behaviour bumps the version in the same push, and the

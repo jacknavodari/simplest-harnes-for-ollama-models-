@@ -1,0 +1,91 @@
+"""End-to-end verification: simulate the exact user flows that broke.
+
+Run before EVERY release:  python verify_e2e.py
+Exits non-zero if any step fails. No Ollama needed - tool calls are
+simulated the way a small local model makes them (no plan_edit,
+empty args, early stop, placeholder attributes, steering, queue).
+"""
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.chdir(tempfile.mkdtemp(prefix="ohp-e2e-"))
+import agent  # noqa: E402
+
+agent.load_plugins()
+FAIL = []
+
+
+def check(name, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + name + (f" - {detail}" if detail and not cond else ""))
+    if not cond:
+        FAIL.append(name)
+
+
+# 1. Calendar flow: create skeleton, edit WITHOUT plan_edit, insert, finish
+r = agent.exec_tool("create_file", {"path": "calendar.html", "content":
+    '<!DOCTYPE html><html><head><style>/* CSS */</style></head>'
+    '<body><input placeholder="New event..."></body></html>'})
+check("create skeleton", "Created" in r, r)
+r = agent.exec_tool("edit_file", {"path": "calendar.html",
+    "old_text": "/* CSS */", "new_text": "body{font-family:system-ui}"})
+check("edit without plan_edit (no plan-guard block)", "Replaced" in r, r)
+r = agent.exec_tool("insert_before", {"path": "calendar.html",
+    "before_text": "</body>",
+    "new_text": "<script>let x=1</script>"})
+check("insert_before section", "Inserted" in r, r)
+check("guard: finished app with placeholder attr passes",
+      agent.unfinished_work("Done!", 3, ["calendar.html"]) is None)
+open("half.html", "w").write("<html><body><script></script></body></html>")
+check("guard: empty script caught",
+      agent.unfinished_work("Done!", 1, ["half.html"]) is not None)
+
+# 2. Empty tool args -> clear error, not KeyError
+r = agent.exec_tool("run_command", {})
+check("missing-arg error is clear", "needs argument" in r, r)
+
+# 3. Steering + queue parsing
+agent.steer("make it dark")
+msgs = [{"role": "user", "content": "build app"}]
+check("steering drains into conversation",
+      agent.drain_steering(msgs) == 1 and "STEERING" in msgs[-1]["content"])
+w = agent.KeyWatcher(lambda: None)
+for ch in "!use blue":
+    w.feed_key(ch)
+w.feed_key("\r")
+check("CLI ! = steer, not queue", w.queued == [] and agent.drain_steering([]) == 1)
+for ch in "next prompt":
+    w.feed_key(ch)
+w.feed_key("\r")
+check("CLI plain Enter = queue", w.queued == ["next prompt"])
+
+# 4. Context budget: huge history trims to fit num_ctx
+big = [{"role": "system", "content": "sys " * 500}] + \
+      [{"role": "user", "content": "x" * 3000} for _ in range(30)]
+trimmed = agent.trim_messages(big, "qwen4:latest")
+chars = sum(len(m["content"]) for m in trimmed)
+check("history trims inside context budget", chars < 26000, f"{chars} chars")
+
+# 5. Blood support present and graceful without Blood installed
+check("blood tools registered",
+      "blood_check" in agent.TOOL_REGISTRY and "blood_guide" in agent.TOOL_REGISTRY)
+check("model told about Blood in system prompt",
+      "blood_guide" in agent.system_with_memory("x"))
+r = agent.exec_tool("create_from_template", {"template": "blood-app", "name": "hello-blood"})
+check("blood template creates", "Created" in r, r)
+check("auto-verify detects .blood", agent.detect_verify_command("hello-blood") == "blood check .")
+
+# 6. Command re-run is real (no stale cache)
+a = agent.exec_tool("run_command", {"command": "echo verify-run"})
+b = agent.exec_tool("run_command", {"command": "echo verify-run"})
+check("same command runs twice for real", a.strip() == b.strip() == "verify-run")
+
+# 7. Self-check: every tool schema/group/gating valid
+check("ohp --check clean", agent.self_check() == [], str(agent.self_check()))
+
+print()
+if FAIL:
+    print(f"E2E FAILED: {len(FAIL)} step(s): {', '.join(FAIL)}")
+    sys.exit(1)
+print("E2E ALL PASS - safe to release")
