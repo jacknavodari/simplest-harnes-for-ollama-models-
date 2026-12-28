@@ -290,7 +290,7 @@ def needs_tools(text):
 # AGENT_ALL_TOOLS=1 restores the old send-everything behaviour.
 _CORE_TOOLS = {
     "plan_edit", "read_file", "edit_file", "create_file", "append_file",
-    "insert_after", "diff_preview", "list_directory", "search_files",
+    "insert_after", "insert_before", "diff_preview", "list_directory", "search_files",
     "file_exists", "run_command", "restore_file",
 }
 _TOOL_GROUPS = {
@@ -492,7 +492,14 @@ def system_with_memory(system_prompt):
             "Create and edit files HERE, in the working folder, using "
             "relative paths. Do NOT create a new subfolder for the app "
             "unless the user explicitly asks for one. If the user names "
-            "a different folder, use that exact folder.")
+            "a different folder, use that exact folder."
+            "\nBuild apps in SMALL STEPS inside the same file: first "
+            "create_file with only the skeleton (head, styles, empty "
+            "body, closing tags), then add ONE section per tool call "
+            "with insert_before (e.g. before </body>) or append_file. "
+            "Never try to write a whole app in one call, and never stop "
+            "between steps - keep adding sections in the same turn "
+            "until the app is complete and runs.")
     summary = load_summary()
     if summary:
         out += "\n\nSummary of earlier conversation:\n" + summary
@@ -1037,7 +1044,7 @@ def set_permission_mode(mode):
 
 
 _MUTATING_TOOLS = {
-    "create_file", "append_file", "insert_after", "edit_file",
+    "create_file", "append_file", "insert_after", "insert_before", "edit_file",
     "delete_file", "delete_directory", "move_file", "copy_file",
     "create_directory", "restore_file", "zip_create", "zip_extract",
     "clipboard_set", "empty_recycle_bin", "download_url",
@@ -1187,7 +1194,7 @@ _UNFINISHED_RE = re.compile(
     re.IGNORECASE)
 
 
-def unfinished_work(content, edits_made):
+def unfinished_work(content, edits_made, edited_paths=None):
     """Why the model must not stop yet, or None. Small local models love
     writing part of an app, announcing the rest, and ending the turn.
     The harness pushes back instead of accepting half an app."""
@@ -1195,6 +1202,22 @@ def unfinished_work(content, edits_made):
     if missing:
         return ("these planned files do not exist yet: "
                 + ", ".join(os.path.basename(f) for f in missing))
+    for path in edited_paths or []:
+        if not path or not os.path.isfile(str(path)):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        low = text.lower()
+        if str(path).lower().endswith((".html", ".htm")):
+            if "<html" in low and "</html>" not in low:
+                return f"{os.path.basename(str(path))} has no closing </html> yet"
+            if low.count("<script") > low.count("</script>"):
+                return f"{os.path.basename(str(path))} has an unclosed <script> block"
+        if re.search(r"\b(TODO|FIXME|placeholder|lorem ipsum)\b", text, re.I):
+            return f"{os.path.basename(str(path))} still contains placeholder/TODO content"
     if edits_made and _UNFINISHED_RE.search(content or ""):
         return "your last message describes work that is not done yet"
     return None
@@ -1496,7 +1519,7 @@ def tool_create_file(args):
 
 @tool(
     name="append_file",
-    description="Append text to the end of a file. Use this instead of edit_file when adding new code/content to the end of a file (e.g. adding a <script> block before </body>).",
+    description="Append text to the very end of a file. For adding a section inside an HTML file use insert_before with marker </body> instead.",
     params={
         "path": {"type": "string", "description": "File path"},
         "content": {"type": "string", "description": "Text to append to the end of the file"}
@@ -1557,6 +1580,41 @@ def tool_insert_after(args):
     _FILE_CACHE.pop((norm, os.path.getmtime(path)), None)
     _FILE_CACHE.pop((norm, None), None)
     return f"Inserted after '{after_text[:50]}...' in {path} (backup saved)"
+
+
+@tool(
+    name="insert_before",
+    description="Insert text BEFORE a marker in a file - the chunked-building tool. Build an HTML app step by step: create the skeleton with closing tags first, then insert_before '</body>' one section at a time, or before '</style>' for more CSS, before '</script>' for more JS. Each call adds one small finished piece.",
+    params={
+        "path": {"type": "string", "description": "File path"},
+        "before_text": {"type": "string", "description": "Marker to insert before, e.g. '</body>'"},
+        "new_text": {"type": "string", "description": "Text to insert before the marker"}
+    },
+    required=["path", "before_text", "new_text"]
+)
+def tool_insert_before(args):
+    path = os.path.normpath(args["path"])
+    before_text = args["before_text"]
+    new_text = args["new_text"]
+    if not before_text:
+        return "Error: 'before_text' cannot be empty"
+    blocked = guard_plan(path)
+    if blocked:
+        return blocked
+    if not os.path.isfile(path):
+        return f"Error: file not found: {path}"
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        content = f.read()
+    if before_text not in content:
+        return f"Error: 'before_text' not found in {path}. Use search_files to find the exact text."
+    new_content = content.replace(before_text, new_text + before_text, 1)
+    ok, msg = validate_written_file(path, new_content)
+    if not ok:
+        return f"Error: {msg}"
+    backup_file(path)
+    with open(path, "w", encoding="utf-8", errors="replace") as f:
+        f.write(new_content)
+    return f"Inserted before '{before_text[:50]}' in {path} (backup saved). Keep going with the next section."
 
 
 @tool(
@@ -3729,7 +3787,7 @@ def main():
                             continue
                 # Completion guard: half an app is not done.
                 if not msg.get("tool_calls") and continue_nudges < 3:
-                    reason = unfinished_work(msg.get("content"), edits_made)
+                    reason = unfinished_work(msg.get("content"), edits_made, edited_paths)
                     if reason:
                         continue_nudges += 1
                         print("\n  " + _c(f"[not finished: {reason} - pushing the model to continue {continue_nudges}/3]", ANSI_YELLOW))
@@ -4318,7 +4376,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 verify_done = False
                 continue_nudges = 0
                 while iters < 80 and (tool_calls_raw or (edits_made and not verify_done)
-                                      or (continue_nudges < 3 and unfinished_work(content, edits_made))):
+                                      or (continue_nudges < 3 and unfinished_work(content, edits_made, edited_paths))):
                     iters += 1
                     # Assistant tool-call message must come BEFORE tool results.
                     msgs.append({"role": "assistant", "content": content, "tool_calls": tool_calls_raw})
@@ -4384,7 +4442,7 @@ class ChatHandler(BaseHTTPRequestHandler):
 
                 # Completion guard (web): same push-back as the CLI.
                 while continue_nudges < 3 and not tool_calls_raw:
-                    reason = unfinished_work(content, edits_made)
+                    reason = unfinished_work(content, edits_made, edited_paths)
                     if not reason:
                         break
                     continue_nudges += 1

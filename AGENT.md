@@ -65,3 +65,10 @@ Example: `download_url("https://images.unsplash.com/photo-1462331940025-496dfbfc
 - Describe or analyze an attached image
 - Extract text from a scanned document (use the ocr_image tool)
 - Compare two documents for similarity (use the embeddings tools)
+
+## Building an app — small steps, same file, same turn
+1. `plan_edit` the file(s) first.
+2. `create_file` with ONLY the skeleton: head, styles, empty body, closing tags (`</body></html>`). Small and valid.
+3. Add ONE finished section per tool call with `insert_before` (marker `</body>` for HTML, `</style>` for CSS, `</script>` for JS) or `append_file` at the end of code files.
+4. Never write a whole app in one call. Never stop between steps to describe what comes next — just make the next call, in the same turn, until the app is complete.
+5. Finish by running it or its tests. No TODOs, no placeholders.
