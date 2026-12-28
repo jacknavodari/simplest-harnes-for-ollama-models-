@@ -1178,6 +1178,36 @@ def run_verify(cwd=None):
     return ok, f"Auto-verify {'passed' if ok else 'FAILED'}: {cmd}\n{tail}{where}"
 
 
+_UNFINISHED_RE = re.compile(
+    r"\b(TODO|FIXME|placeholder|not implemented|coming soon|"
+    r"let me know if you (want|would like) me to continue|"
+    r"i('ll| will) (now )?(continue|add|create|implement|finish)|"
+    r"next,? i('ll| will)|in the next (step|part)|"
+    r"rest of the (app|code|files)|remaining (files|parts|code))\b",
+    re.IGNORECASE)
+
+
+def unfinished_work(content, edits_made):
+    """Why the model must not stop yet, or None. Small local models love
+    writing part of an app, announcing the rest, and ending the turn.
+    The harness pushes back instead of accepting half an app."""
+    missing = [f for f in sorted(_PLANNED_FILES) if not os.path.exists(f)]
+    if missing:
+        return ("these planned files do not exist yet: "
+                + ", ".join(os.path.basename(f) for f in missing))
+    if edits_made and _UNFINISHED_RE.search(content or ""):
+        return "your last message describes work that is not done yet"
+    return None
+
+
+def _continue_nudge(reason):
+    return (f"You stopped, but the work is unfinished: {reason}. "
+            "Continue NOW with tool calls - do not describe what you "
+            "will do, do it. Finish the whole task in this turn: every "
+            "planned file created, no placeholders, and run the app or "
+            "its tests to prove it works before your final message.")
+
+
 def exec_tool(name, args):
     """Look up a tool by name in the registry and execute it with the given args."""
     entry = TOOL_REGISTRY.get(name)
@@ -3588,9 +3618,10 @@ def main():
             edits_made = 0
             edited_paths = []
             verify_done = False
+            continue_nudges = 0
             user_msg_idx = len(messages) - 1  # Track user message position
             tool_iterations = 0
-            MAX_TOOL_ITERATIONS = 40
+            MAX_TOOL_ITERATIONS = int(os.environ.get("AGENT_MAX_TOOL_ITERATIONS", "80"))
 
                 # Tool loop: keep going until model gives a text reply
             while True:
@@ -3696,6 +3727,15 @@ def main():
                                 "content": report + "\nFix the failure, then finish.",
                             })
                             continue
+                # Completion guard: half an app is not done.
+                if not msg.get("tool_calls") and continue_nudges < 3:
+                    reason = unfinished_work(msg.get("content"), edits_made)
+                    if reason:
+                        continue_nudges += 1
+                        print("\n  " + _c(f"[not finished: {reason} - pushing the model to continue {continue_nudges}/3]", ANSI_YELLOW))
+                        messages.append({"role": "user",
+                                         "content": _continue_nudge(reason)})
+                        continue
                 # If no tool calls, we're done
                 if not msg.get("tool_calls"):
                     total = time.monotonic() - total_start
@@ -4276,7 +4316,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                 edits_made = 0
                 edited_paths = []
                 verify_done = False
-                while iters < 40 and (tool_calls_raw or (edits_made and not verify_done)):
+                continue_nudges = 0
+                while iters < 80 and (tool_calls_raw or (edits_made and not verify_done)
+                                      or (continue_nudges < 3 and unfinished_work(content, edits_made))):
                     iters += 1
                     # Assistant tool-call message must come BEFORE tool results.
                     msgs.append({"role": "assistant", "content": content, "tool_calls": tool_calls_raw})
@@ -4339,6 +4381,48 @@ class ChatHandler(BaseHTTPRequestHandler):
                                 )
                                 content = msg.get("content", "")
                                 tool_calls_raw = msg.get("tool_calls", [])
+
+                # Completion guard (web): same push-back as the CLI.
+                while continue_nudges < 3 and not tool_calls_raw:
+                    reason = unfinished_work(content, edits_made)
+                    if not reason:
+                        break
+                    continue_nudges += 1
+                    self._write_event({"type": "verify",
+                                       "content": f"Not finished: {reason} - continuing ({continue_nudges}/3)"})
+                    msgs.append({"role": "assistant", "content": content})
+                    msgs.append({"role": "user", "content": _continue_nudge(reason)})
+                    msg = chat(model_name, msgs, use_tools=True,
+                               stream_to_stdout=False, tools=turn_tools,
+                               on_token=lambda delta: self._write_event(
+                                   {"type": "token", "content": delta}))
+                    content = msg.get("content", "")
+                    tool_calls_raw = msg.get("tool_calls", [])
+                    # Execute any tool calls the continuation produced.
+                    while tool_calls_raw:
+                        msgs.append({"role": "assistant", "content": content,
+                                     "tool_calls": tool_calls_raw})
+                        for tc in tool_calls_raw:
+                            fn = tc["function"]
+                            targs = fn["arguments"]
+                            if isinstance(targs, str):
+                                try:
+                                    targs = json.loads(targs)
+                                except (json.JSONDecodeError, TypeError):
+                                    targs = {}
+                            tresult = exec_tool(fn["name"], targs)
+                            if fn["name"] in _EDIT_TOOLS and not str(tresult).startswith("Error"):
+                                edits_made += 1
+                            self._write_event({"type": "tool", "name": fn["name"],
+                                               "result": str(tresult)[:1000]})
+                            msgs.append({"role": "tool",
+                                         "content": str(tresult)[:8000]})
+                        msg = chat(model_name, msgs, use_tools=True,
+                                   stream_to_stdout=False, tools=turn_tools,
+                                   on_token=lambda delta: self._write_event(
+                                       {"type": "token", "content": delta}))
+                        content = msg.get("content", "")
+                        tool_calls_raw = msg.get("tool_calls", [])
 
                 msgs.append({"role": "assistant", "content": content})
                 save_session(msgs)
