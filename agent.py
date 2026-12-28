@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.5.2"
+__version__ = "1.5.3"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -115,6 +115,23 @@ class AgentInterrupted(Exception):
 # run_command poll it so a stop lands within a fraction of a second,
 # even while the model is still thinking or a command is running.
 _INTERRUPT = threading.Event()
+_STEER_QUEUE = []  # mid-task steering messages from the user
+_STEER_LOCK = threading.Lock()
+
+def steer(text):
+    with _STEER_LOCK:
+        _STEER_QUEUE.append(str(text))
+
+def drain_steering(messages):
+    """Inject queued steering into the conversation; return count."""
+    with _STEER_LOCK:
+        pending = _STEER_QUEUE[:]
+        _STEER_QUEUE.clear()
+    for text in pending:
+        messages.append({"role": "user", "content":
+            "[STEERING from the user, mid-task - adjust what you are "
+            f"doing NOW, do not restart from zero]: {text}"})
+    return len(pending)
 _ACTIVE_RESP = None  # live Ollama response, so Esc+X can unblock readline()
 _ACTIVE_WATCHER = None  # CLI key watcher, paused during y/N confirmations
 
@@ -178,7 +195,10 @@ class KeyWatcher:
         if key in ("\r", "\n"):  # Enter: queue this prompt, run it next
             line = "".join(self.buffer).strip()
             self.buffer = []
-            if line:
+            if line.startswith("!") and len(line) > 1:
+                steer(line[1:].strip())
+                print(f"\n[steering: {line[1:61]}]", file=sys.stderr, flush=True)
+            elif line:
                 self.queued.append(line)
                 print(f"\n[queued: {line[:60]}]", file=sys.stderr, flush=True)
         elif key in ("\x08", "\x7f"):  # backspace
@@ -3850,6 +3870,8 @@ def main():
             while True:
                 if _INTERRUPT.is_set():
                     raise AgentInterrupted()
+                if drain_steering(messages):
+                    print("\n  " + _c("[steering received - adjusting]", ANSI_CYAN))
                 tool_iterations += 1
                 if tool_iterations > MAX_TOOL_ITERATIONS:
                     if _colors_enabled():
@@ -4113,6 +4135,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 <div id="input-area">
 <textarea id="input" rows="1" placeholder="Type a message... (Enter to send, Shift+Enter for a new line)" disabled></textarea>
 <button id="stop" onclick="stopAgent()" style="display:none">Stop (Esc+X)</button>
+<button id="steer" onclick="steerAgent()" style="display:none">Steer</button>
 <button id="send" onclick="send()" disabled>Send</button>
 </div>
 </div>
@@ -4265,6 +4288,14 @@ document.getElementById('input').value = prompt;
 send();
 });
 }
+async function steerAgent() {
+const input = document.getElementById('input');
+const text = input.value.trim();
+if (!text) return;
+input.value = '';
+const r = await apiPost('/api/steer', {message: text});
+addMsg('system', r.error ? r.error : 'Steering: ' + text);
+}
 async function clearChat() {
 const r = await apiPost('/api/clear', {});
 if (r.error) { addMsg('error', r.error); return; }
@@ -4291,6 +4322,7 @@ generating = true;
 btn.disabled = false;
 btn.textContent = 'Queue';
 stopBtn.style.display = '';
+document.getElementById('steer').style.display = '';
 // Input stays enabled so the next message can be typed while waiting.
 addMsg('user', text);
 stickToBottom = true;
@@ -4389,6 +4421,7 @@ send();
 return;
 }
 stopBtn.style.display = 'none';
+document.getElementById('steer').style.display = 'none';
 input.focus();
 scrollDown();
 }
@@ -4581,6 +4614,13 @@ class ChatHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/warmup":
             model = self._read_body().get("model") or selected_model_name
             self._write_json(200, warm_up_model(model))
+        elif self.path == "/api/steer":
+            text = (self._read_body().get("message") or "").strip()
+            if not text:
+                self._write_json(400, {"error": "empty steering message"})
+            else:
+                steer(text)
+                self._write_json(200, {"status": "steering queued"})
         elif self.path == "/api/stop":
             if _CHAT_LOCK.locked():
                 _request_interrupt()
@@ -4645,6 +4685,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                     for m in msgs[-6:] if m.get("role") == "user"
                 )
                 turn_tools = select_tools(recent_user)
+                drain_steering(msgs)
                 msg = chat(
                     model_name, msgs,
                     use_tools=needs_tools(message),
@@ -4695,6 +4736,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                         if len(tresult) > 8000:
                             tresult = tresult[:8000] + "\n...(truncated at 8,000 chars)"
                         msgs.append({"role": "tool", "content": tresult})
+                    drain_steering(msgs)
                     msg = chat(
                         model_name, msgs, use_tools=True, stream_to_stdout=False,
                         tools=turn_tools,
@@ -4718,6 +4760,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                                     "role": "user",
                                     "content": report + "\nFix the failure, then finish.",
                                 })
+                                drain_steering(msgs)
                                 msg = chat(
                                     model_name, msgs, use_tools=True,
                                     stream_to_stdout=False, tools=turn_tools,
@@ -4738,6 +4781,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                                        "content": f"Not finished: {reason} - continuing ({continue_nudges}/8)"})
                     msgs.append({"role": "assistant", "content": content})
                     msgs.append({"role": "user", "content": _continue_nudge(reason)})
+                    drain_steering(msgs)
                     msg = chat(model_name, msgs, use_tools=True,
                                stream_to_stdout=False, tools=turn_tools,
                                on_token=lambda delta: self._write_event(
@@ -4763,6 +4807,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                                                "result": str(tresult)[:1000]})
                             msgs.append({"role": "tool",
                                          "content": str(tresult)[:8000]})
+                        drain_steering(msgs)
                         msg = chat(model_name, msgs, use_tools=True,
                                    stream_to_stdout=False, tools=turn_tools,
                                    on_token=lambda delta: self._write_event(

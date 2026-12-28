@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.3 — 2026-12-28
+
+- **Steering**: redirect the agent mid-task without stopping it.
+  CLI: type `!make it dark` + Enter while it works. Web: type and
+  click **Steer**. The message is injected at the next tool-loop step
+  as "[STEERING ... adjust NOW, do not restart]". Plain Enter still
+  queues a whole new prompt for after the turn.
+
 ## 1.5.2 — 2026-12-28
 
 The calendar app actually finished; the harness then trapped the model.
