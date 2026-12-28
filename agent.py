@@ -298,15 +298,26 @@ _TOOL_GROUPS = {
         "delete_file", "delete_directory", "move_file", "copy_file",
         "create_directory", "zip_create", "zip_extract", "file_hash",
         "csv_preview", "json_format", "image_info", "ocr_image",
+        "xlsx_info", "xlsx_read", "xlsx_write", "xlsx_append",
+        "xlsx_to_csv", "pdf_info", "pdf_extract_text", "pdf_merge",
+        "pdf_split", "pdf_extract_pages", "pdf_rotate", "folder_watch",
+        "folder_watch_reset", "book_to_skill", "book_to_skill_check",
     },
-    "web": {"web_search", "web_research", "fetch_url", "download_url", "download_youtube"},
+    "web": {"web_search", "web_research", "fetch_url", "download_url",
+            "download_youtube", "scrapling_get", "scrapling_fetch",
+            "scrapling_stealth", "browser_goto", "browser_extract",
+            "browser_click", "browser_fill", "browser_screenshot",
+            "browser_close", "torrent_download", "torrent_status",
+            "torrent_search"},
     "memory": {
         "remember_fact", "recall_facts", "forget_fact",
         "get_embeddings", "cosine_similarity",
     },
     "system": {
         "sys_info", "get_time", "timestamp", "clipboard_get",
-        "clipboard_set", "empty_recycle_bin",
+        "clipboard_set", "empty_recycle_bin", "find_python", "fix_path",
+        "fix_python_path", "check_command", "fix_env", "android",
+        "python_exec",
     },
     "utils": {
         "base64_codec", "color_convert", "hello", "lorem",
@@ -316,12 +327,12 @@ _TOOL_GROUPS = {
 _GROUP_HINTS = {
     "files": re.compile(
         r"\b(delete|remove|move|rename|copy|zip|unzip|archive|hash|checksum|"
-        r"csv|json|image|photo|picture|ocr|folder|directory|sterge|muta|"
+        r"csv|json|image|photo|picture|ocr|folder|directory|sterge|muta|xlsx|excel|pdf|book|epub|"
         r"copiaza|arhiv)\w*\b|\.(zip|csv|json|png|jpe?g|gif|pdf|docx|xlsx)\b",
         re.IGNORECASE),
     "web": re.compile(
         r"\b(web|internet|online|url|website|site|download|youtube|search the|"
-        r"fetch|browse|research|cauta pe net|descarca)\b|https?://",
+        r"fetch|browse|research|scrape|torrent|magnet|cauta pe net|descarca)\b|https?://",
         re.IGNORECASE),
     "memory": re.compile(
         r"\b(remember|recall|forget|memorize|memory|fact|tine minte|"
@@ -329,6 +340,7 @@ _GROUP_HINTS = {
         re.IGNORECASE),
     "system": re.compile(
         r"\b(clipboard|recycle|system|disk|drive|cpu|ram|memory usage|"
+        r"android|apk|python|path|environment|env|"
         r"time|date|today|clock|ora|data de azi)\b",
         re.IGNORECASE),
     "utils": re.compile(
@@ -1016,6 +1028,10 @@ _MUTATING_TOOLS = {
     "github_create_issue", "github_comment", "github_update_issue",
     "github_create_branch", "github_write_file",
     "github_create_pull_request", "github_merge_pull_request",
+    "python_exec", "xlsx_write", "xlsx_append", "pdf_merge", "pdf_split",
+    "pdf_extract_pages", "pdf_rotate", "torrent_download",
+    "browser_click", "browser_fill", "browser_screenshot",
+    "fix_path", "fix_python_path", "fix_env", "book_to_skill",
 }
 _READONLY_CMD = re.compile(
     r"^\s*(git\s+(status|diff|log|show|branch|remote)|ls|dir|pwd|cd|"
@@ -1037,6 +1053,13 @@ def permission_gate(name, args):
             return ("Error: blocked by plan mode (read-only). "
                     "Describe the change instead, or switch mode to ask/auto.")
         # ask mode: every command needs a yes (handled below)
+    elif name == "android":
+        # One tool, many actions: status/list/info/devices are reads,
+        # setup/new/build/install/uninstall/clean change things.
+        action = str((args or {}).get("command") or "").strip().lower()
+        if action.split()[:1] and action.split()[0] in (
+                "status", "list", "info", "devices", "logcat"):
+            return None
     elif name not in _MUTATING_TOOLS:
         return None
     if PERMISSION_MODE == "plan":
