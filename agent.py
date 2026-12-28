@@ -3222,7 +3222,33 @@ def run_benchmark(model):
     print(f"Benchmark {model}: {score}/{len(cases)}")
     return score
 
-def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, on_token=None, tools=None):
+def chat(model, messages, use_tools=True, stream_to_stdout=True,
+         on_start=None, on_token=None, tools=None):
+    """chat() with one automatic retry when Ollama drops the connection
+    (WinError 10054 / connection reset - usually the model runner
+    crashed or ran out of memory mid-generation)."""
+    try:
+        return _chat_once(model, messages, use_tools, stream_to_stdout,
+                          on_start, on_token, tools)
+    except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+        if _INTERRUPT.is_set():
+            raise
+        print("\n[Ollama dropped the connection - retrying once...]",
+              file=sys.stderr, flush=True)
+        time.sleep(2)
+        warm_up_model(model)
+        try:
+            return _chat_once(model, messages, use_tools, stream_to_stdout,
+                              on_start, on_token, tools)
+        except (ConnectionResetError, ConnectionAbortedError,
+                BrokenPipeError, OSError) as e:
+            raise Exception(
+                "Ollama closed the connection twice (the model runner "
+                "likely crashed or ran out of memory). Restart Ollama, "
+                "or pick a smaller model, then say 'continue'. "
+                f"({e})")
+
+def _chat_once(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, on_token=None, tools=None):
     """Send messages to Ollama and return the assistant message dict.
     If stream_to_stdout is True, print tokens as they arrive.
     on_start is called when the first chunk arrives (use to stop thinking animation).
