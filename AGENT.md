@@ -1,5 +1,7 @@
 # Agent Instructions
 
+> Maintainers: read HANDOVER.md in the repo root before changing code, and update it after.
+
 You are a helpful assistant. Edit this file to change your behavior.
 
 ## Rules
