@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.5.1"
+__version__ = "1.5.2"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1242,7 +1242,7 @@ def unfinished_work(content, edits_made, edited_paths=None):
                 return f"{os.path.basename(str(path))} has an EMPTY <style> - no CSS written yet"
             if "<script" not in low and "<body" in low:
                 return f"{os.path.basename(str(path))} has no <script> at all - an app needs its JavaScript"
-        if re.search(r"\b(TODO|FIXME|placeholder|lorem ipsum)\b", text, re.I):
+        if re.search(r"\b(TODO|FIXME|lorem ipsum)\b|placeholder(?!\s*=)", text, re.I):
             return f"{os.path.basename(str(path))} still contains placeholder/TODO content"
     if edits_made and _UNFINISHED_RE.search(content or ""):
         return "your last message describes work that is not done yet"
@@ -2016,11 +2016,9 @@ def tool_run_command(args):
         content = entry["content"]
         lines = content.count('\n') + 1
         return f"[Already read {entry['read_count']}x] {os.path.basename(file_path)}: {len(content):,} chars, {lines} lines. Content is in your message history — use edit_file with exact text from there."
-    # Check for duplicate command
-    if cmd in _CMD_CACHE:
-        entry = _CMD_CACHE[cmd]
-        entry["count"] += 1
-        return f"[Already ran {entry['count']}x] Same command as before. Result: {entry['result'][:200]}..."
+    # No command-result cache: after an edit, the same test command
+    # MUST run again. A stale "[Already ran]" result trapped the model
+    # in a fix loop on 2026-12-28 while the app was already done.
     try:
         timeout_s = float(os.environ.get("AGENT_COMMAND_TIMEOUT", "300"))
     except ValueError:
@@ -2068,11 +2066,6 @@ def tool_run_command(args):
     if stderr:
         output += f"\n[stderr] {stderr}"
     output = output.strip() if output else "(no output)"
-    # Cache the result
-    if len(_CMD_CACHE) >= _CMD_CACHE_MAX:
-        # Remove oldest entry
-        _CMD_CACHE.pop(next(iter(_CMD_CACHE)))
-    _CMD_CACHE[cmd] = {"result": output, "count": 1}
     return output
 
 

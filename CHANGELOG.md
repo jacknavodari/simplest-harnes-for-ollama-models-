@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.2 — 2026-12-28
+
+The calendar app actually finished; the harness then trapped the model.
+
+- **Completion guard false positive fixed**: an HTML input's
+  `placeholder="..."` attribute no longer counts as unfinished content.
+  It caused 8 continuation nudges on a completed app.
+- **Command-result cache removed**: re-running a test command after an
+  edit returned a stale "[Already ran]" result, so fixes never showed.
+  Commands always run for real now.
+
 ## 1.5.1 — 2026-12-28
 
 Fixes from the calendar-app test on Ionel's PC.
