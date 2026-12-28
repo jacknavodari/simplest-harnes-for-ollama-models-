@@ -992,11 +992,15 @@ def _unified_diff(path, old_text, new_text):
 
 
 def guard_plan(path):
-    """Return an error message if the path was not declared in plan_edit, else None."""
-    if _norm(path) not in _PLANNED_FILES:
-        return (f"Error: edit blocked by plan guard — '{path}' was not declared in plan_edit. "
-                "Call plan_edit first with the list of files you will modify (and what you'll "
-                "change), then retry.")
+    """Track the file in the plan; never block.
+
+    The old strict guard deadlocked small models: create a file, then
+    every edit bounced until plan_edit was called (Ionel, 2026-12-28:
+    "fix this plan guard forever"). Planning still matters for the
+    completion guard, so undeclared files are auto-declared here.
+    Backups + destructive confirmations remain the safety net.
+    """
+    _PLANNED_FILES.add(_norm(path))
     return None
 
 
@@ -1677,7 +1681,7 @@ def tool_read_file(args):
 
 @tool(
     name="edit_file",
-    description="Find and replace text in a file. Pass path + old_text + new_text. The old_text must match EXACTLY as it appears in the file (copy from read_file output). Use diff_preview first to verify the change. File must be declared in plan_edit first.",
+    description="Find and replace text in a file. Pass path + old_text + new_text. The old_text must match EXACTLY as it appears in the file (copy from read_file output). Use diff_preview first to verify the change. ",
     params={
         "path": {"type": "string", "description": "File path"},
         "old_text": {"type": "string", "description": "Exact text to find (must match file content exactly)"},
@@ -1824,7 +1828,7 @@ def tool_create_directory(args):
 
 @tool(
     name="delete_file",
-    description="Delete a file (must be declared in plan_edit first; the user is asked to confirm).",
+    description="Delete a file (the user is asked to confirm).",
     params={
         "path": {"type": "string", "description": "File path to delete"}
     },
@@ -1847,7 +1851,7 @@ def tool_delete_file(args):
 
 @tool(
     name="delete_directory",
-    description="Delete a directory and all its contents (must be declared in plan_edit first; the user is asked to confirm).",
+    description="Delete a directory and all its contents (the user is asked to confirm).",
     params={
         "path": {"type": "string", "description": "Directory path to delete"}
     },
@@ -1870,7 +1874,7 @@ def tool_delete_directory(args):
 
 @tool(
     name="move_file",
-    description="Move or rename a file or directory (source must be declared in plan_edit first).",
+    description="Move or rename a file or directory .",
     params={
         "source": {"type": "string", "description": "Current path"},
         "destination": {"type": "string", "description": "New path"}
@@ -1905,7 +1909,7 @@ def tool_move_file(args):
 
 @tool(
     name="copy_file",
-    description="Copy a file or folder to a new location (overwriting an existing destination must be declared in plan_edit first).",
+    description="Copy a file or folder to a new location .",
     params={
         "source": {"type": "string", "description": "File to copy"},
         "destination": {"type": "string", "description": "Where to copy it"}

@@ -97,6 +97,7 @@ big model reviews — both local).
 
 ## Session log (newest first, one line each)
 
+- 2026-12-28 — plan guard no longer blocks: undeclared files auto-declared (Ionel: 'fix this plan guard forever').
 - 2026-12-28 — v1.5.0: all 10 roadmap items implemented (109 tools).
 - 2026-12-28 — v1.4.1: web folder picker, prompt queue, completion
   guard, insert_before chunked building, needs_tools keywords
