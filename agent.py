@@ -47,9 +47,19 @@ from datetime import datetime
 
 __version__ = "1.3.0"
 
-OLLAMA_URL = "http://localhost:11434/api/chat"
-OLLAMA_MODELS_URL = "http://localhost:11434/api/tags"
-OLLAMA_EMBED_URL = "http://localhost:11434/api/embed"
+# 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
+# ::1 first while Ollama listens on IPv4, adding delays/timeouts.
+OLLAMA_HOST = os.environ.get("AGENT_OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_URL = OLLAMA_HOST + "/api/chat"
+OLLAMA_MODELS_URL = OLLAMA_HOST + "/api/tags"
+OLLAMA_EMBED_URL = OLLAMA_HOST + "/api/embed"
+# How long to wait for Ollama while a model loads / generates. The old
+# hard-coded 10s killed the first message whenever loading a model
+# into VRAM took longer than that ("timed out" in the web UI).
+try:
+    OLLAMA_TIMEOUT = float(os.environ.get("AGENT_OLLAMA_TIMEOUT", "600"))
+except ValueError:
+    OLLAMA_TIMEOUT = 600.0
 
 # --- Memory + speed settings (override with environment variables) ---
 # AGENT_NUM_CTX: context window sent to Ollama. 8192 is a good balance;
@@ -2718,7 +2728,7 @@ def list_all_models():
     """Fetch ALL models from Ollama (no tool filter), sorted by size."""
     try:
         req = urllib.request.Request(OLLAMA_MODELS_URL)
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read())
             models = []
             for m in data.get("models", []):
@@ -2742,6 +2752,23 @@ def list_all_models():
             return models
     except Exception:
         return []
+
+
+def warm_up_model(model):
+    """Ask Ollama to load a model into memory now (keep_alive), so the
+    first real message does not pay the load time. Best effort."""
+    if not model:
+        return {"status": "no model"}
+    payload = json.dumps({"model": model, "keep_alive": KEEP_ALIVE}).encode()
+    req = urllib.request.Request(
+        OLLAMA_HOST + "/api/generate", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:
+            resp.read()
+        return {"status": "loaded", "model": model}
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
 
 
 def find_model(name):
@@ -2960,7 +2987,7 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, 
     data = json.dumps(payload).encode()
     req = urllib.request.Request(OLLAMA_URL, data=data, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        resp = urllib.request.urlopen(req, timeout=10)
+        resp = urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         raise Exception(f"Ollama API error ({e.code}): {body[:500]}")
@@ -2984,6 +3011,11 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True, on_start=None, 
                 raise AgentInterrupted("".join(content_parts))
             try:
                 raw_line = resp.readline()
+            except TimeoutError:
+                raise Exception(
+                    f"Ollama did not answer within {OLLAMA_TIMEOUT:g}s. "
+                    "The model may still be loading - try again, or pick "
+                    "a smaller model.")
             except (ConnectionResetError, OSError):
                 if _INTERRUPT.is_set():
                     raise AgentInterrupted("".join(content_parts))
@@ -3746,6 +3778,7 @@ async function reload() {
 const r = await apiPost('/api/reload', {});
 if (r.error) { addMsg('error', r.error); return; }
 await loadModels();
+warmUp();
 await loadTools();
 addMsg('system', 'Agent reloaded (' + (r.tools || '?') + ' tools).');
 }
@@ -3908,9 +3941,17 @@ const r = await apiPost('/api/mode', {mode: e.target.value});
 if (r.error) addMsg('error', r.error);
 else addMsg('system', 'Permission mode: ' + r.mode);
 });
+async function warmUp() {
+if (!selectedModel) return;
+document.getElementById('status').textContent = 'Loading model ' + selectedModel + '...';
+const r = await apiPost('/api/warmup', {model: selectedModel});
+document.getElementById('status').textContent = r.status === 'loaded'
+  ? 'Connected - ' + selectedModel + ' loaded'
+  : 'Connected (' + models.length + ' models)';
+}
 document.getElementById('modelSelect').addEventListener('change', (e) => {
 const m = models[Number(e.target.value)];
-if (m) selectedModel = m.full;
+if (m) { selectedModel = m.full; warmUp(); }
 });
 await loadModels();
 await loadTools();
@@ -4014,6 +4055,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                 self._write_json(200, {"mode": mode})
             else:
                 self._write_json(400, {"error": "mode must be plan, ask or auto"})
+        elif self.path == "/api/warmup":
+            model = self._read_body().get("model") or selected_model_name
+            self._write_json(200, warm_up_model(model))
         elif self.path == "/api/stop":
             if _CHAT_LOCK.locked():
                 _request_interrupt()
