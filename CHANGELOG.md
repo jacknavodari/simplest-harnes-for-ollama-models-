@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.8 — 2026-12-29
+
+- Eval pack: verify_e2e.py now checks Ionel's exact failing prompts
+  (blood, flower) - right tools offered, schema budget, num_ctx floor.
+  Whole verify runs in ~0.4s.
+- Tool-call repair: missing-argument errors include an example call
+  to retry once with real values.
+- Stable prompt prefix: tool schemas sorted every turn for Ollama
+  prompt-cache hits.
+
 ## 1.5.7 — 2026-12-28
 
 - **Tool-schema budget fixed** (verified): groups were too coarse -

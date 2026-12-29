@@ -94,6 +94,13 @@ for q in ("can you make some code in blood",
 check("blood tools sent on blood turn",
       "blood_guide" in [t["function"]["name"] for t in agent.select_tools("code in blood")])
 
+# 9. Eval pack: Ionel's exact failing prompts (2026-12-28)
+check("eval blood prompt offers blood_guide",
+      "blood_guide" in [t["function"]["name"] for t in agent.select_tools("can you make some code in blood")])
+check("eval flower prompt offers web_search+download_url",
+      {"web_search","download_url"} <= {t["function"]["name"] for t in agent.select_tools("add background to that html app search web for picture with flower")})
+check("eval num_ctx floor", agent.suggested_num_ctx("m", 8) >= 4096)
+
 print()
 if FAIL:
     print(f"E2E FAILED: {len(FAIL)} step(s): {', '.join(FAIL)}")

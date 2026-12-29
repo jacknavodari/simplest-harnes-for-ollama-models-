@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.5.7"
+__version__ = "1.5.8"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -427,8 +427,10 @@ def select_tool_names(text):
 def select_tools(text):
     """Tool schemas for this turn only (see select_tool_names)."""
     names = select_tool_names(text)
-    return [t for t in build_tool_schemas()
-            if t["function"]["name"] in names]
+    # Sorted = stable prompt prefix, so Ollama prompt cache hits.
+    return sorted((t for t in build_tool_schemas()
+                   if t["function"]["name"] in names),
+                  key=lambda t: t["function"]["name"])
 
 
 def load_session():
@@ -1326,8 +1328,9 @@ def exec_tool(name, args):
     missing = [r for r in entry.get("required", [])
                if not (args or {}).get(r) and (args or {}).get(r) != 0]
     if missing:
+        example = {r: "..." for r in entry.get("required", [])}
         return (f"Error: {name} needs argument(s): {', '.join(missing)}. "
-                f"Call it again with them filled in.")
+                f"Retry ONCE like this: {name}({example}) with real values.")
     # Destructive shell commands need a human yes, even though delete_file
     # and delete_directory already ask inside their own implementations.
     if name == "run_command":
