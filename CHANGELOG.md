@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.0 — 2026-12-30
+
+- **Subagents**: the main agent is the capo/jupan - it splits big jobs
+  and delegates pieces with `spawn_worker`. Each worker runs with its
+  OWN fresh context (own messages, own tool loop, max 25 rounds) and
+  returns only its final result, so the capo's context stays small.
+  Workers can spawn sub-workers to depth 2; up to 1000 workers per
+  session (AGENT_MAX_WORKERS). They run one at a time on the local
+  model (one GPU), capo -> worker progress shown in terminal.
+  113 tools.
+
 ## 1.5.9 — 2026-12-29
 
 - **ask_user**: the agent now questions you when a choice changes the

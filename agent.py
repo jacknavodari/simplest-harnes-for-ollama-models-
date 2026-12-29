@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.5.9"
+__version__ = "1.6.0"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -323,7 +323,7 @@ def needs_tools(text):
 _CORE_TOOLS = {
     "plan_edit", "read_file", "edit_file", "create_file", "append_file",
     "insert_after", "insert_before", "diff_preview", "list_directory", "search_files",
-    "file_exists", "run_command", "restore_file", "ask_user",
+    "file_exists", "run_command", "restore_file", "ask_user", "spawn_worker",
 }
 _TOOL_GROUPS = {
     "files": {
@@ -554,6 +554,10 @@ def system_with_memory(system_prompt):
             "create_file with only the skeleton (head, styles, empty "
             "body, closing tags), then add ONE section per tool call "
             "with insert_before (e.g. before </body>) or append_file. "
+            "\nYou are the capo: for big jobs split the work and delegate "
+            "pieces with spawn_worker (each worker has its own context, "
+            "only its result returns). Keep your own context for the plan "
+            "and final check."
             "\nAsk the user with ask_user when a choice changes the result "
             "(design, scope, approach) - 2-4 short options. Do not ask "
             "about trivial details."
@@ -1140,6 +1144,9 @@ _CONFIRM_HANDLER = None  # CLI sets this; web leaves it None (ask = blocked)
 _ASK_HANDLER = None  # CLI: input(); web: wait for /api/answer
 _PENDING_QUESTION = {"question": None, "options": [], "answer": None}
 _QUESTION_EVENT = threading.Event()
+_WORKER_DEPTH = 0
+_WORKER_COUNT = 0
+MAX_WORKERS = int(os.environ.get("AGENT_MAX_WORKERS", "1000"))
 
 
 def set_permission_mode(mode):
@@ -1575,6 +1582,60 @@ def tool_ask_user(args):
     if not answer:
         return "User did not answer. Decide yourself and continue."
     return f"User answered: {answer}"
+
+
+@tool(
+    name="spawn_worker",
+    description=("Delegate ONE self-contained subtask to a worker subagent with its "
+                 "OWN fresh context (you are the capo/jupan). Use for big jobs: "
+                 "split into pieces, spawn a worker per piece, each returns only "
+                 "its final result, so your context stays small. Workers run one "
+                 "at a time on the local model. Give the worker everything it "
+                 "needs in 'task' - it cannot see this conversation."),
+    params={
+        "task": {"type": "string", "description": "Complete self-contained task for the worker"},
+        "role": {"type": "string", "description": "Short role name, e.g. css-worker"},
+    },
+    required=["task"],
+)
+def tool_spawn_worker(args):
+    global _WORKER_DEPTH, _WORKER_COUNT
+    if _WORKER_DEPTH >= 2:
+        return "Error: workers cannot spawn deeper (max depth 2). Do it yourself."
+    if _WORKER_COUNT >= MAX_WORKERS:
+        return f"Error: worker limit reached ({MAX_WORKERS})."
+    _WORKER_COUNT += 1
+    role = str(args.get("role") or f"worker-{_WORKER_COUNT}")
+    task = str(args.get("task") or "")
+    print(f"  [capo -> {role}] {task[:100]}", file=sys.stderr, flush=True)
+    messages = [
+        {"role": "system", "content": system_with_memory(
+            f"You are {role}, a worker subagent. Do ONLY this task, in the "
+            "working folder, in small steps. When done, reply with a short "
+            "final result: what you did, files changed, anything left.")},
+        {"role": "user", "content": task},
+    ]
+    tools = select_tools(task)
+    _WORKER_DEPTH += 1
+    try:
+        for _ in range(25):
+            reply = chat(selected_model_name, messages, use_tools=True,
+                         stream_to_stdout=False, tools=tools)
+            messages.append(reply)
+            calls = reply.get("tool_calls") or []
+            if not calls:
+                result = str(reply.get("content") or "").strip()
+                print(f"  [{role} done]", file=sys.stderr, flush=True)
+                return f"[{role} result]\n{result[:4000]}"
+            for call in calls:
+                fn = call.get("function") or {}
+                out = exec_tool(fn.get("name"), fn.get("arguments") or {})
+                messages.append({"role": "tool", "content": str(out)[:6000]})
+        return f"[{role}] stopped after 25 tool rounds; partial work may exist."
+    except Exception as e:
+        return f"[{role}] failed: {e}"
+    finally:
+        _WORKER_DEPTH -= 1
 
 
 @tool(

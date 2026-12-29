@@ -108,6 +108,25 @@ check("ask_user returns answer",
 check("ask_user in core tools",
       "ask_user" in [t["function"]["name"] for t in agent.select_tools("create app")])
 
+# 11. Subagent worker: own context, only result returns (2026-12-30)
+agent.selected_model_name = "fake"
+_seq = []
+def _fake_chat(model, messages, use_tools=True, stream_to_stdout=True, tools=None, **k):
+    _seq.append(1)
+    if len(_seq) == 1:
+        return {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "create_file",
+                          "arguments": {"path": "w.txt", "content": "x"}}}]}
+    return {"role": "assistant", "content": "done w.txt"}
+_real_chat = agent.chat
+agent.chat = _fake_chat
+try:
+    out = agent.exec_tool("spawn_worker", {"task": "make w.txt", "role": "w1"})
+finally:
+    agent.chat = _real_chat
+check("worker result returns to capo", "done w.txt" in out, out)
+check("worker depth restored", agent._WORKER_DEPTH == 0)
+
 print()
 if FAIL:
     print(f"E2E FAILED: {len(FAIL)} step(s): {', '.join(FAIL)}")
