@@ -101,6 +101,13 @@ check("eval flower prompt offers web_search+download_url",
       {"web_search","download_url"} <= {t["function"]["name"] for t in agent.select_tools("add background to that html app search web for picture with flower")})
 check("eval num_ctx floor", agent.suggested_num_ctx("m", 8) >= 4096)
 
+# 10. ask_user interaction (2026-12-29)
+agent._ASK_HANDLER = lambda q, o: o[0]
+check("ask_user returns answer",
+      agent.exec_tool("ask_user", {"question": "Dark?", "options": "Dark|Light"}) == "User answered: Dark")
+check("ask_user in core tools",
+      "ask_user" in [t["function"]["name"] for t in agent.select_tools("create app")])
+
 print()
 if FAIL:
     print(f"E2E FAILED: {len(FAIL)} step(s): {', '.join(FAIL)}")

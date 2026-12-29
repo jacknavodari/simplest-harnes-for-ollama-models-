@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.5.8"
+__version__ = "1.5.9"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -323,7 +323,7 @@ def needs_tools(text):
 _CORE_TOOLS = {
     "plan_edit", "read_file", "edit_file", "create_file", "append_file",
     "insert_after", "insert_before", "diff_preview", "list_directory", "search_files",
-    "file_exists", "run_command", "restore_file",
+    "file_exists", "run_command", "restore_file", "ask_user",
 }
 _TOOL_GROUPS = {
     "files": {
@@ -554,6 +554,9 @@ def system_with_memory(system_prompt):
             "create_file with only the skeleton (head, styles, empty "
             "body, closing tags), then add ONE section per tool call "
             "with insert_before (e.g. before </body>) or append_file. "
+            "\nAsk the user with ask_user when a choice changes the result "
+            "(design, scope, approach) - 2-4 short options. Do not ask "
+            "about trivial details."
             "\nBlood language support is built in: blood_guide (read "
             "BEFORE writing Blood code), blood_check (fast compiler "
             "check after edits), blood-app template. If the user says "
@@ -1059,6 +1062,34 @@ def guard_plan(path):
     return None
 
 
+def ask_user_cli(question, options):
+    watcher = _ACTIVE_WATCHER
+    if watcher:
+        watcher.pause()
+    try:
+        print(f"\n  ? {question}")
+        for i, o in enumerate(options, 1):
+            print(f"    {i}. {o}")
+        raw = input("  Your answer (number or text): ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            return options[int(raw) - 1]
+        return raw
+    except (EOFError, KeyboardInterrupt):
+        return ""
+    finally:
+        if watcher:
+            watcher.resume()
+
+
+def ask_user_web(question, options):
+    _PENDING_QUESTION.update(question=question, options=options, answer=None)
+    _QUESTION_EVENT.clear()
+    _QUESTION_EVENT.wait(timeout=600)
+    answer = _PENDING_QUESTION["answer"]
+    _PENDING_QUESTION.update(question=None, options=[], answer=None)
+    return answer or ""
+
+
 def confirm_destructive(what):
     """Ask the user to confirm a destructive action. Returns True if confirmed."""
     watcher = _ACTIVE_WATCHER
@@ -1106,6 +1137,9 @@ PERMISSION_MODE = os.environ.get("AGENT_PERMISSION_MODE", "auto").lower()
 if PERMISSION_MODE not in PERMISSION_MODES:
     PERMISSION_MODE = "auto"
 _CONFIRM_HANDLER = None  # CLI sets this; web leaves it None (ask = blocked)
+_ASK_HANDLER = None  # CLI: input(); web: wait for /api/answer
+_PENDING_QUESTION = {"question": None, "options": [], "answer": None}
+_QUESTION_EVENT = threading.Event()
 
 
 def set_permission_mode(mode):
@@ -1518,6 +1552,29 @@ def read_any_file(path):
         return content
     except Exception as e:
         return f"Error reading file: {e}"
+
+
+@tool(
+    name="ask_user",
+    description=("Ask the user ONE question when a choice would change the result "
+                 "(design, scope, approach) or you are unsure. Give 2-4 short "
+                 "options. Do NOT ask about trivial details - decide those. "
+                 "Returns the user's answer; then continue with it."),
+    params={
+        "question": {"type": "string", "description": "The question, short"},
+        "options": {"type": "string", "description": "Options separated by | e.g. Dark theme|Light theme|Surprise me"},
+    },
+    required=["question"],
+)
+def tool_ask_user(args):
+    question = str(args.get("question") or "").strip()
+    options = [o.strip() for o in str(args.get("options") or "").split("|") if o.strip()][:4]
+    if _ASK_HANDLER is None:
+        return "No user available to answer. Decide yourself and continue."
+    answer = _ASK_HANDLER(question, options)
+    if not answer:
+        return "User did not answer. Decide yourself and continue."
+    return f"User answered: {answer}"
 
 
 @tool(
@@ -3578,7 +3635,9 @@ def main():
     selected_model_name = model_name
     if not _web_mode:
         _CONFIRM_HANDLER = confirm_destructive
+        globals()["_ASK_HANDLER"] = ask_user_cli
     if _web_mode:
+        globals()["_ASK_HANDLER"] = ask_user_web
         # Block: returning here would exit the process and kill the
         # daemon server thread immediately.
         start_web_server(block=True)
@@ -4267,6 +4326,32 @@ if (r.error) { addMsg('error', r.error); return; }
 await loadFolder();
 checkSchedule();
 setInterval(checkSchedule, 60000);
+let shownQuestion = null;
+setInterval(async () => {
+  try {
+    const d = await api('/api/status');
+    if (d.question && d.question !== shownQuestion) {
+      shownQuestion = d.question;
+      addMsg('assistant', '? ' + d.question);
+      const row = document.createElement('div');
+      (d.options || []).forEach(o => {
+        const b = document.createElement('button');
+        b.textContent = o; b.style.margin = '4px';
+        b.onclick = async () => { row.remove(); shownQuestion = null;
+          addMsg('user', o); await apiPost('/api/answer', {answer: o}); };
+        row.appendChild(b);
+      });
+      const inp = document.createElement('input');
+      inp.placeholder = 'or type your answer + Enter'; inp.style.margin = '4px';
+      inp.onkeydown = async e => { if (e.key === 'Enter' && inp.value.trim()) {
+        row.remove(); shownQuestion = null; addMsg('user', inp.value);
+        await apiPost('/api/answer', {answer: inp.value.trim()}); } };
+      row.appendChild(inp);
+      document.getElementById('messages').appendChild(row);
+      row.scrollIntoView();
+    }
+  } catch (e) {}
+}, 1500);
 await loadModels();
 warmUp();
 await loadTools();
@@ -4643,6 +4728,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                 "model": selected_model_name,
                 "mode": PERMISSION_MODE,
                 "folder": os.getcwd(),
+                "question": _PENDING_QUESTION["question"],
+                "options": _PENDING_QUESTION["options"],
             })
         else:
             self._write_json(404, {"error": "Not found"})
@@ -4668,6 +4755,10 @@ class ChatHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/warmup":
             model = self._read_body().get("model") or selected_model_name
             self._write_json(200, warm_up_model(model))
+        elif self.path == "/api/answer":
+            _PENDING_QUESTION["answer"] = (self._read_body().get("answer") or "").strip()
+            _QUESTION_EVENT.set()
+            self._write_json(200, {"status": "answered"})
         elif self.path == "/api/steer":
             text = (self._read_body().get("message") or "").strip()
             if not text:

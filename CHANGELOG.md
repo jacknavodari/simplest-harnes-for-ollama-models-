@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.9 — 2026-12-29
+
+- **ask_user**: the agent now questions you when a choice changes the
+  result (design, scope, approach) with 2-4 tappable options, then
+  continues with your answer. CLI: numbered prompt. Web: question +
+  option buttons + free-text answer appear in chat. 112 tools.
+
 ## 1.5.8 — 2026-12-29
 
 - Eval pack: verify_e2e.py now checks Ionel's exact failing prompts
