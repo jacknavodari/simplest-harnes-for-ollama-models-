@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.7.4"
+__version__ = "1.7.5"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -565,6 +565,20 @@ def system_with_memory(system_prompt):
             "BEFORE writing Blood code), blood_check (fast compiler "
             "check after edits), blood-app template. If the user says "
             "'blood' about programming, that is what they mean."
+            "\nGUI/exe apps: a --noconsole exe hides every startup "
+            "error, so (1) the app MUST log exceptions to a file "
+            "(%APPDATA%/<App>/app.log or beside the exe) from the "
+            "first line; (2) build a CONSOLE debug version first, run "
+            "it, read its output, fix crashes, only then build "
+            "--noconsole; (3) smoke-test means: launch the exe, wait "
+            "5s, confirm the process is STILL alive AND a window "
+            "exists, then kill it - tasklist alone proves nothing, a "
+            "crashed exe also shows briefly; (4) never tell the user "
+            "it works until that smoke test passes - test it "
+            "yourself, deliver working. Long silent builds "
+            "(PyInstaller, pip): redirect output to a log file and "
+            "poll it, or the watchdog kills them. Python not on "
+            "PATH: use find_python, do not scan the drive."
             "\nNever try to write a whole app in one call, and never stop "
             "between steps - keep adding sections in the same turn "
             "until the app is complete and runs.")
@@ -2276,6 +2290,9 @@ def tool_run_command(args):
         idle_s = float(os.environ.get("AGENT_COMMAND_IDLE_TIMEOUT", "45"))
     except ValueError:
         idle_s = 45.0
+    if re.search(r"pyinstaller|pip\s+install|npm\s+(install|ci)|"
+                 r"cargo\s+build|dotnet\s+build", cmd, re.IGNORECASE):
+        idle_s = max(idle_s, 240.0)  # known long silent builds
     out_lines, err_lines = [], []
     last_output = [time.monotonic()]
 
@@ -3484,6 +3501,42 @@ def run_benchmark(model):
     print(f"Benchmark {model}: {score}/{len(cases)}")
     return score
 
+def ensure_ollama(wait_s=20):
+    """If Ollama is down, try to start `ollama serve` hidden and
+    wait for it. Returns True when reachable. (Ionel 2026-12-31:
+    Ollama died mid-task and the turn just errored out.)"""
+    def _up():
+        try:
+            urllib.request.urlopen(OLLAMA_URL + "/api/version",
+                                   timeout=2)
+            return True
+        except Exception:
+            return False
+    if _up():
+        return True
+    exe = shutil.which("ollama")
+    if not exe and os.name == "nt":
+        cand = os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                            "Programs", "Ollama", "ollama.exe")
+        exe = cand if os.path.isfile(cand) else None
+    if not exe:
+        return False
+    try:
+        kw = {}
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+        subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, **kw)
+    except Exception:
+        return False
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        if _up():
+            return True
+        time.sleep(1)
+    return False
+
+
 def chat(model, messages, use_tools=True, stream_to_stdout=True,
          on_start=None, on_token=None, tools=None):
     """chat() with one automatic retry when Ollama drops the connection
@@ -3503,6 +3556,14 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True,
                     if t["function"]["name"] in _CORE_TOOLS] or tools
             return _chat_once(model, short, use_tools, stream_to_stdout,
                               on_start, on_token, core)
+        if "Cannot reach Ollama" in str(e):
+            print("\n[Ollama not reachable - trying to start it...]",
+                  file=sys.stderr, flush=True)
+            if ensure_ollama():
+                return _chat_once(model, messages, use_tools,
+                                  stream_to_stdout, on_start, on_token,
+                                  tools)
+            raise
         if not isinstance(e, (ConnectionResetError, ConnectionAbortedError,
                               BrokenPipeError)):
             raise

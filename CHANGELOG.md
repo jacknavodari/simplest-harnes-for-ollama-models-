@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.5 — 2026-12-31
+
+- Fixes from the PyMusicPlayer session: **find_python** tool (no more guessing/scanning for python.exe); watchdog gives PyInstaller/pip/npm/cargo builds 240s idle instead of killing them at 45s; Ollama dying mid-task now auto-starts `ollama serve` and retries once; system prompt hard rules for GUI/exe apps - log file from line one, console debug build first, smoke test = process alive + window exists after 5s, never claim it works untested.
+
 ## 1.7.4 — 2026-12-31
 
 - **Work backup**: every mutating tool call (file content, edits, commands) is appended verbatim to `.ohp/work-backup.md` before it runs, and the GUI shows the full content on screen in green - if a tool fails, copy-paste the work from screen or backup and continue.
