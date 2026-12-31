@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.4 — 2026-12-31
+
+- **Work backup**: every mutating tool call (file content, edits, commands) is appended verbatim to `.ohp/work-backup.md` before it runs, and the GUI shows the full content on screen in green - if a tool fails, copy-paste the work from screen or backup and continue.
+
 ## 1.7.3 — 2026-12-31
 
 - **Command watchdog**: run_command streams output and is killed if silent for 45s (AGENT_COMMAND_IDLE_TIMEOUT) instead of hanging idle up to 300s; whole-drive scans (`where /R C:\`, `dir /s C:\`) are blocked up front with a narrower alternative. GUI status bar shows the running tool + elapsed seconds, so quiet work is visible.
