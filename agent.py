@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.7.6"
+__version__ = "1.7.7"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1376,6 +1376,14 @@ def unfinished_work(content, edits_made, edited_paths=None):
                 return f"{os.path.basename(str(path))} has an EMPTY <style> - no CSS written yet"
             if "<script" not in low and "<body" in low:
                 return f"{os.path.basename(str(path))} has no <script> at all - an app needs its JavaScript"
+        if str(path).lower().endswith(".py"):
+            try:
+                compile(text, str(path), "exec")
+            except SyntaxError as _se:
+                return (f"{os.path.basename(str(path))} does not even "
+                        f"parse: {_se.msg} at line {_se.lineno} - the "
+                        "file is truncated or broken. Finish it before "
+                        "building/running anything.")
         if str(path).lower().endswith(".py") and re.search(
                 r"customtkinter|tkinter|PyQt|PySide|wx\.", text):
             if not re.search(r"mainloop\s*\(|\.exec\s*\(|"
@@ -1428,6 +1436,15 @@ def exec_tool(name, args):
     if blocked:
         log_event("tool_denied", tool=name, mode=PERMISSION_MODE)
         return blocked
+    # Empty-args auto-repair: small models keep sending {} for
+    # read_file/file_exists. If exactly the path is missing and we
+    # know the last file touched, fill it instead of erroring.
+    if name in ("read_file", "file_exists") and not (args or {}).get("path"):
+        _last = globals().get("_LAST_FILE_PATH")
+        if _last:
+            args = dict(args or {}, path=_last)
+    if (args or {}).get("path"):
+        globals()["_LAST_FILE_PATH"] = str(args["path"])
     missing = [r for r in entry.get("required", [])
                if not (args or {}).get(r) and (args or {}).get(r) != 0]
     if missing:
@@ -2284,6 +2301,10 @@ def tool_run_command(args):
                 cmd = f'"{_py}" -m pip' + cmd[_m.end():]
             else:
                 cmd = f'"{_py}"' + cmd[_m.end():]
+    if "<<" in cmd and os.name == "nt":
+        return ("Error: cmd.exe has no heredoc (<<) - that fails with "
+                "'<< was unexpected'. Write the script with "
+                "create_file, then run it.")
     # Watchdog guard: whole-drive scans hang silently for minutes
     # (Ionel, 2026-12-31: `where /R C:\ python.exe` sat idle forever).
     if re.search(r"\bwhere\s+/r\s+[a-z]:\\?\s", cmd, re.IGNORECASE) or \

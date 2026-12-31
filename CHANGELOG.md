@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.7 — 2026-12-31
+
+- Empty tool arguments auto-repaired: read_file/file_exists with no path reuse the last file touched instead of erroring in a loop. Unix heredoc (<<) in cmd commands blocked with guidance. Completion guard now compiles edited .py files - truncated/broken files (music_player.py ended mid-class) block "done".
+
 ## 1.7.6 — 2026-12-31
 
 - Watchdog round 2 (PyMusicPlayer): loop breaker - identical tool call 3x is blocked; empty-argument errors tell the model to write real values; `python`/`py`/`pip` commands auto-resolve to the real python.exe when not on PATH; completion guard catches GUI apps with no mainloop/__main__ entry point (exe starts and exits silently - the actual PyMusicPlayer bug).
