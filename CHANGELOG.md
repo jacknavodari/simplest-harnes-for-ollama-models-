@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.1 — 2026-12-31
+
+- GUI: **Execute plan** button - one click from plan mode to doing (switches to ask mode so each mutating step is approved, then tells the agent to execute the plan from the conversation).
+
 ## 1.7.0 — 2026-12-31
 
 - **OHP GUI**: native window (`ohp_gui.pyw` / `ohp-gui.bat`), no CLI

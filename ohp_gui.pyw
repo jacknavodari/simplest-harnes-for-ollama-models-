@@ -273,6 +273,8 @@ def main():
             show_history()
             status(f"Folder: {os.getcwd()}")
 
+    ttk.Button(row2, text="▶ Execute plan",
+               command=lambda: execute_plan()).pack(side="right", padx=(6, 0))
     ttk.Button(row2, text="Folder…", command=pick_folder).pack(side="right")
     ttk.Button(row2, text="Clear chat",
                command=lambda: clear_chat()).pack(side="right", padx=6)
@@ -327,6 +329,23 @@ def main():
         if not model_var.get():
             append("\nNo Ollama models found - start Ollama, then "
                    "restart OHP GUI.\n", "err")
+
+    def execute_plan():
+        """One click from plan mode to doing: switch to ask (approve
+        each mutating step) and tell the agent to execute the plan
+        from the conversation. Already in ask/auto: just send it."""
+        if state["busy"]:
+            messagebox.showinfo("OHP", "Agent is busy - stop it first.")
+            return
+        if mode_var.get() == "plan":
+            mode_var.set("ask")
+            agent.set_permission_mode("ask")
+            status("Mode: ask - approve each step of the plan.")
+        input_text.delete("1.0", "end")
+        input_text.insert("1.0",
+            "Execute the plan above now, step by step. "
+            "Do not re-plan; start with step 1.")
+        send()
 
     def clear_chat():
         if state["busy"]:
