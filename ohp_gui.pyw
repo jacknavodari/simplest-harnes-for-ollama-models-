@@ -261,8 +261,35 @@ def main():
                             state="readonly")
     mode_box.pack(side="right", padx=(6, 14))
     tk.Label(top, text="Mode", bg=bg, fg=dim).pack(side="right")
+    # Big AUTO toggle: ON = agent edits/runs without asking every
+    # time (Ionel, 2026-12-31). Default ON.
+    auto_btn = tk.Button(top, text="", relief="flat", bd=0,
+                         font=("Segoe UI", 10, "bold"),
+                         padx=12, pady=2, cursor="hand2")
+    auto_btn.pack(side="right", padx=(6, 14))
+
+    def refresh_auto():
+        on = mode_var.get() == "auto"
+        auto_btn.config(
+            text="● AUTO" if on else "○ AUTO",
+            bg="#1f7a3d" if on else "#3a3f4a",
+            fg="white" if on else "#9aa3b2",
+            activebackground="#24914a" if on else "#454b58",
+            activeforeground="white")
+
+    def toggle_auto():
+        mode_var.set("ask" if mode_var.get() == "auto" else "auto")
+        agent.set_permission_mode(mode_var.get())
+        refresh_auto()
+        status("AUTO on - edits run without asking."
+               if mode_var.get() == "auto"
+               else "AUTO off - agent asks before edits.")
+
+    auto_btn.config(command=toggle_auto)
     mode_box.bind("<<ComboboxSelected>>",
-                  lambda _e: agent.set_permission_mode(mode_var.get()))
+                  lambda _e: (agent.set_permission_mode(mode_var.get()),
+                              refresh_auto()))
+    refresh_auto()
 
     folder_var = tk.StringVar(value=os.getcwd())
     row2 = tk.Frame(root, bg=bg)
@@ -341,16 +368,17 @@ def main():
                    "restart OHP GUI.\n", "err")
 
     def execute_plan():
-        """One click from plan mode to doing: switch to ask (approve
-        each mutating step) and tell the agent to execute the plan
+        """One click from plan mode to doing: switch to AUTO (no
+        per-edit questions) and tell the agent to execute the plan
         from the conversation. Already in ask/auto: just send it."""
         if state["busy"]:
             messagebox.showinfo("OHP", "Agent is busy - stop it first.")
             return
         if mode_var.get() == "plan":
-            mode_var.set("ask")
-            agent.set_permission_mode("ask")
-            status("Mode: ask - approve each step of the plan.")
+            mode_var.set("auto")
+            agent.set_permission_mode("auto")
+            refresh_auto()
+            status("Mode: AUTO - executing the plan without asking.")
         input_text.delete("1.0", "end")
         input_text.insert("1.0",
             "Execute the plan above now, step by step. "

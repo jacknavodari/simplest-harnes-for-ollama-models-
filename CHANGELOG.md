@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.7 — 2026-12-31
+
+- Big **AUTO toggle button** in the GUI (green ON by default): edits run without asking every time. Execute plan now switches plan -> AUTO instead of ask.
+
 ## 1.8.6 — 2026-12-31
 
 - Ionel's local updates merged: alias repair no longer remaps names a tool genuinely takes (text vs content), search_files defaults path, broken-write errors explain when the original was already broken, read_file hard-stops at 3 re-reads, edit_file not-found hints, utf-8 command output.
