@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.4"
+__version__ = "1.8.5"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -324,7 +324,8 @@ _CORE_TOOLS = {
     "plan_edit", "read_file", "edit_file", "create_file", "append_file",
     "insert_after", "insert_before", "diff_preview", "list_directory", "search_files",
     "file_exists", "run_command", "restore_file", "ask_user", "spawn_worker",
-    "find_python", "fix_python_path", "check_command", "launch_app",
+    "find_python", "fix_python_path", "check_command", "launch_app",
+    "make_app_env",
 }
 _TOOL_GROUPS = {
     "files": {
@@ -582,7 +583,10 @@ def system_with_memory(system_prompt):
             "PATH: use find_python, do not scan the drive. Launch "
             "GUI apps ONLY with launch_app (detached + alive check) - "
             "run_command blocks on GUI apps and the watchdog kills "
-            "them. Stop exploring and EDIT: you already have the "
+            "them. Every Python app gets its OWN environment inside "
+            "its folder: call make_app_env first (.venv + packages), "
+            "then run/build ONLY with the venv python it returns. "
+            "Stop exploring and EDIT: you already have the "
             "file content in history, re-reading wastes turns."
             "\nNever try to write a whole app in one call, and never stop "
             "between steps - keep adding sections in the same turn "
@@ -2588,6 +2592,56 @@ def tool_launch_app(args):
         except Exception:
             pass
     return result
+
+
+@tool(
+    name="make_app_env",
+    description=("Create a per-app Python venv INSIDE the app folder "
+                 "(.venv) and install packages into it. ALWAYS do "
+                 "this for a new Python app before running/building: "
+                 "isolated deps, no PATH/global pollution, PyInstaller "
+                 "from the venv bundles exactly what the app uses. "
+                 "Returns the venv python path to use afterwards."),
+    params={
+        "packages": {"type": "string",
+                     "description": "Space-separated pip packages, e.g. 'customtkinter pygame mutagen pyinstaller'"},
+        "folder": {"type": "string",
+                   "description": "App folder (default: working folder)"},
+    },
+    required=[]
+)
+def tool_make_app_env(args):
+    folder = str((args or {}).get("folder") or ".")
+    pkgs = str((args or {}).get("packages") or "").split()
+    venv_dir = os.path.join(folder, ".venv")
+    venv_py = os.path.join(
+        venv_dir, "Scripts" if os.name == "nt" else "bin",
+        "python.exe" if os.name == "nt" else "python")
+    if not os.path.isfile(venv_py):
+        base = shutil.which("python") or shutil.which("python3") \
+            or sys.executable
+        if os.name == "nt" and "WindowsApps" in str(base):
+            import glob as _g
+            cands = sorted(_g.glob(os.path.join(
+                os.environ.get("LOCALAPPDATA", ""), "Programs",
+                "Python", "Python3*", "python.exe")), reverse=True)
+            base = cands[0] if cands else base
+        r = subprocess.run([base, "-m", "venv", venv_dir],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            return f"Error: venv creation failed: {(r.stderr or r.stdout)[-500:]}"
+    out = [f"venv ready: {venv_py}"]
+    if pkgs:
+        r = subprocess.run([venv_py, "-m", "pip", "install", "--quiet",
+                            *pkgs], capture_output=True, text=True,
+                           timeout=900)
+        if r.returncode != 0:
+            return (f"Error: pip install failed: "
+                    f"{(r.stderr or r.stdout)[-800:]}")
+        out.append(f"installed: {' '.join(pkgs)}")
+    out.append(f'Use this python for run/build: "{venv_py}" '
+               f'(pyinstaller: "{venv_py}" -m PyInstaller ...)')
+    return "\n".join(out)
 
 
 @tool(

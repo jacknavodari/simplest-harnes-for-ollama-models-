@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.5 — 2026-12-31
+
+- **make_app_env**: per-app .venv inside the app folder with packages installed; prompt requires it for every Python app, run/build with the venv python only.
+
 ## 1.8.4 — 2026-12-31
 
 - GUI default model is now qwen4:latest when present.
