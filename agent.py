@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.7.3"
+__version__ = "1.7.4"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1403,6 +1403,22 @@ def exec_tool(name, args):
         ):
             log_event("tool_denied", tool=name, command=command[:200])
             return "Error: user denied this destructive command."
+    # Work backup (Ionel, 2026-12-31): if a tool fails, the work the
+    # model wrote must not be lost. Every mutating call is appended
+    # verbatim to .ohp/work-backup.md BEFORE it runs, so the code is
+    # always copy-pasteable from disk (and shown on screen in GUI).
+    if name in _MUTATING_TOOLS or name == "run_command":
+        try:
+            os.makedirs(".ohp", exist_ok=True)
+            with open(os.path.join(".ohp", "work-backup.md"), "a",
+                      encoding="utf-8") as _bf:
+                _bf.write(f"\n\n--- {datetime.now():%Y-%m-%d %H:%M:%S} "
+                          f"{name} ---\n")
+                _bf.write(json.dumps(args or {}, ensure_ascii=False,
+                                     indent=2))
+                _bf.write("\n")
+        except Exception:
+            pass
     started = time.monotonic()
     try:
         result = entry["fn"](args)

@@ -292,6 +292,8 @@ def main():
     chat_text.tag_configure("tool", foreground=dim,
                             font=("Consolas", 9))
     chat_text.tag_configure("err", foreground="#f38ba8")
+    chat_text.tag_configure("code", foreground="#a6e3a1",
+                            font=("Consolas", 9))
 
     status_var = tk.StringVar(value="Ready.")
     tk.Label(root, textvariable=status_var, bg=bg, fg=dim, anchor="w",
