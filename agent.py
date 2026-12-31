@@ -324,6 +324,7 @@ _CORE_TOOLS = {
     "plan_edit", "read_file", "edit_file", "create_file", "append_file",
     "insert_after", "insert_before", "diff_preview", "list_directory", "search_files",
     "file_exists", "run_command", "restore_file", "ask_user", "spawn_worker",
+    "find_python", "fix_python_path", "check_command",
 }
 _TOOL_GROUPS = {
     "files": {
