@@ -75,6 +75,8 @@ check("plan mode: collaborative Q&A guidance",
       and "ask_user" in _plan_sys)
 check("plan mode: ask_user in core tools", "ask_user" in agent._CORE_TOOLS)
 agent.set_permission_mode("auto")
+r = agent.exec_tool("run_command", {"command": "where /R C:\\ python.exe"})
+check("watchdog blocks whole-drive scan", "watchdog" in r, r[:80])
 check("blood tools registered",
       "blood_check" in agent.TOOL_REGISTRY and "blood_guide" in agent.TOOL_REGISTRY)
 check("model told about Blood in system prompt",

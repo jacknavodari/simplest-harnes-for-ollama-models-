@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.7.2"
+__version__ = "1.7.3"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -2210,6 +2210,15 @@ def _extract_file_from_cmd(cmd):
 )
 def tool_run_command(args):
     cmd = args["command"].strip()
+    # Watchdog guard: whole-drive scans hang silently for minutes
+    # (Ionel, 2026-12-31: `where /R C:\ python.exe` sat idle forever).
+    if re.search(r"\bwhere\s+/r\s+[a-z]:\\?\s", cmd, re.IGNORECASE) or \
+            re.search(r"\bdir\s+/s\b[^&|]*\b[a-z]:\\\s*($|[&|])",
+                      cmd, re.IGNORECASE):
+        return ("Error: blocked by watchdog - that scans the whole "
+                "drive and hangs silently. Narrow it: for Python use "
+                "`where python` or `py -0p`; for files use search_files "
+                "in the project folder, or dir /s on ONE subfolder.")
     # Check if this is reading a file already cached by read_file
     file_path = _extract_file_from_cmd(cmd)
     if file_path and file_path in _READ_HISTORY:
@@ -2243,27 +2252,61 @@ def tool_run_command(args):
                 os.killpg(os.getpgid(proc.pid), 9)
         except Exception:
             proc.kill()
-    deadline = time.monotonic() + timeout_s
-    while True:
+    # Watchdog: stream output so silence is measurable. A command
+    # that prints nothing for AGENT_COMMAND_IDLE_TIMEOUT seconds
+    # (default 45) is almost certainly hung or scanning - kill it
+    # and tell the model, instead of sitting idle for 300s.
+    try:
+        idle_s = float(os.environ.get("AGENT_COMMAND_IDLE_TIMEOUT", "45"))
+    except ValueError:
+        idle_s = 45.0
+    out_lines, err_lines = [], []
+    last_output = [time.monotonic()]
+
+    def _pump(stream, sink):
         try:
-            stdout, stderr = proc.communicate(timeout=0.2)
-            break
-        except subprocess.TimeoutExpired:
-            if _INTERRUPT.is_set():
-                _kill_tree()
-                stdout, stderr = proc.communicate()
-                partial = (stdout or "").strip()
-                return (
-                    "Interrupted by user (Esc+X). Command killed."
-                    + (f" Partial output:\n{partial[:2000]}" if partial else "")
-                )
-            if time.monotonic() > deadline:
-                _kill_tree()
-                proc.communicate()
-                return (
-                    f"Error: command timed out after {timeout_s:g}s and was killed. "
-                    "Run it in smaller steps, or raise AGENT_COMMAND_TIMEOUT."
-                )
+            for line in stream:
+                sink.append(line)
+                last_output[0] = time.monotonic()
+        except Exception:
+            pass
+
+    for stream, sink in ((proc.stdout, out_lines),
+                         (proc.stderr, err_lines)):
+        threading.Thread(target=_pump, args=(stream, sink),
+                         daemon=True).start()
+    deadline = time.monotonic() + timeout_s
+    while proc.poll() is None:
+        if _INTERRUPT.is_set():
+            _kill_tree()
+            proc.wait()
+            partial = "".join(out_lines).strip()
+            return (
+                "Interrupted by user. Command killed."
+                + (f" Partial output:\n{partial[:2000]}" if partial else "")
+            )
+        now = time.monotonic()
+        if now > deadline:
+            _kill_tree()
+            proc.wait()
+            return (
+                f"Error: command timed out after {timeout_s:g}s and was killed. "
+                "Run it in smaller steps, or raise AGENT_COMMAND_TIMEOUT."
+            )
+        if idle_s > 0 and now - last_output[0] > idle_s:
+            _kill_tree()
+            proc.wait()
+            partial = "".join(out_lines).strip()
+            return (
+                f"Error: watchdog killed the command - no output for "
+                f"{idle_s:g}s, it looked hung (silent scan or waiting "
+                "for input). Do NOT retry it as-is: narrow the scope, "
+                "add a timeout, or use a faster targeted command."
+                + (f" Partial output:\n{partial[:2000]}" if partial else "")
+            )
+        time.sleep(0.2)
+    time.sleep(0.1)  # let pump threads drain
+    stdout, stderr = "".join(out_lines), "".join(err_lines)
     output = stdout
     if stderr:
         output += f"\n[stderr] {stderr}"

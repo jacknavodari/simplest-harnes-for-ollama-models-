@@ -125,6 +125,7 @@ def run_turn(message, model, emit):
                             targs = {}
                     if agent._INTERRUPT.is_set():
                         raise agent.AgentInterrupted(content)
+                    emit({"type": "tool_start", "name": tname})
                     tresult = str(agent.exec_tool(tname, targs))
                     if tname in agent._EDIT_TOOLS \
                             and not tresult.startswith("Error"):
@@ -197,7 +198,8 @@ def main():
     from tkinter import filedialog, messagebox, ttk
 
     events = queue.Queue()
-    state = {"busy": False, "streaming": False}
+    state = {"busy": False, "streaming": False,
+             "tool": None, "tool_since": 0.0, "busy_since": 0.0}
 
     def confirm_handler(what):
         """Called from the worker thread; dialog runs on the UI thread."""
@@ -377,6 +379,9 @@ def main():
         append("\nOHP: ", "ohp")
         state["streaming"] = False
         set_busy(True)
+        import time as _t
+        state["busy_since"] = _t.monotonic()
+        state["tool"] = None
         status(f"Thinking with {model_var.get()}…")
         threading.Thread(
             target=run_turn,
@@ -400,7 +405,13 @@ def main():
         if kind == "token":
             state["streaming"] = True
             append(ev["content"])
+        elif kind == "tool_start":
+            import time as _t
+            state["tool"] = ev["name"]
+            state["tool_since"] = _t.monotonic()
+            append(f"\n  [{ev['name']}] running…", "tool")
         elif kind == "tool":
+            state["tool"] = None
             first = ev["result"].splitlines()[0] if ev["result"] else ""
             append(f"\n  [{ev['name']}] {first[:160]}\n", "tool")
             status(f"Tool: {ev['name']}")
@@ -466,7 +477,17 @@ def main():
                 handle(events.get_nowait())
         except queue.Empty:
             pass
-        root.after(50, poll)
+        if state["busy"]:
+            import time as _t
+            if state["tool"]:
+                secs = int(_t.monotonic() - state["tool_since"])
+                status(f"[{state['tool']}] running {secs}s - "
+                       "watchdog kills silent commands at 45s; "
+                       "Stop kills it now.")
+            else:
+                secs = int(_t.monotonic() - state["busy_since"])
+                status(f"Working… {secs}s (model thinking / streaming)")
+        root.after(250, poll)
 
     input_text.bind("<Return>", lambda e: (send(), "break")[1]
                     if not e.state & 0x1 else None)

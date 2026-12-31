@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.3 — 2026-12-31
+
+- **Command watchdog**: run_command streams output and is killed if silent for 45s (AGENT_COMMAND_IDLE_TIMEOUT) instead of hanging idle up to 300s; whole-drive scans (`where /R C:\`, `dir /s C:\`) are blocked up front with a narrower alternative. GUI status bar shows the running tool + elapsed seconds, so quiet work is visible.
+
 ## 1.7.2 — 2026-12-31
 
 - **Plan mode is now collaborative**: the model no longer dumps a finished plan. It asks one question at a time with ask_user (options), locks in each answer, adapts when you ask back or change direction, then presents the numbered plan and asks execute-or-change before calling it final. Tools are forced on in plan mode so ask_user is always available. Works in GUI, web, CLI.
