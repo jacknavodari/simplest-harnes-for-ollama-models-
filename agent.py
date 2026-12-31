@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.1"
+__version__ = "1.8.2"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -2449,6 +2449,9 @@ def tool_run_command(args):
     if re.search(r"pyinstaller|pip\s+install|npm\s+(install|ci)|"
                  r"cargo\s+build|dotnet\s+build", cmd, re.IGNORECASE):
         idle_s = max(idle_s, 240.0)  # known long silent builds
+    if re.search(r"start-sleep|timeout\s+/t|\bsleep\s+\d|ping\s+-n",
+                 cmd, re.IGNORECASE):
+        idle_s = 0  # deliberate wait/poll: silence is expected
     out_lines, err_lines = [], []
     last_output = [time.monotonic()]
 

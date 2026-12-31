@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.2 — 2026-12-31
+
+- Watchdog no longer kills deliberate wait/poll commands (Start-Sleep, timeout /t, sleep, ping -n) - build polling works.
+
 ## 1.8.1 — 2026-12-31
 
 - Empty check_command/search_files/list_directory calls get sensible defaults (python / def|class / .) instead of erroring; loop breaker confirmed working in the wild.
