@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.7.8"
+__version__ = "1.7.9"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1282,6 +1282,13 @@ def detect_verify_command(cwd=None):
         return "npm test --silent"
     if any(n.endswith(".blood") for n in names):
         return "blood check ."
+    pys = [n for n in names if n.endswith(".py")
+           and n not in ("agent.py", "ohp_gui.pyw")]
+    if pys:
+        # At minimum every app file must parse - truncated files
+        # (music_player.py) fail here, not on the user's screen.
+        return (f'"{sys.executable}" -m py_compile '
+                + " ".join(f'"{p}"' for p in pys))
     return None
 
 
@@ -1492,6 +1499,19 @@ def exec_tool(name, args):
     started = time.monotonic()
     try:
         result = entry["fn"](args)
+        if name in _MUTATING_TOOLS:
+            globals()["_READONLY_STREAK"] = 0
+        elif name in ("read_file", "list_directory", "search_files",
+                      "file_exists"):
+            globals()["_READONLY_STREAK"] = \
+                globals().get("_READONLY_STREAK", 0) + 1
+            if globals()["_READONLY_STREAK"] >= 8 and isinstance(result, str):
+                globals()["_READONLY_STREAK"] = 0
+                result += ("\n\n[watchdog] 8 read-only calls without "
+                           "an edit. You have enough context - EDIT "
+                           "now (edit_file/append_file) or ask_user. "
+                           "Do not read/search again this turn unless "
+                           "an edit fails.")
         if not isinstance(result, str):
             result = json.dumps(result, ensure_ascii=False, indent=2) if isinstance(result, (dict, list)) else str(result)
         log_event(

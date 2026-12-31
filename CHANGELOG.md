@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.9 — 2026-12-31
+
+- Auto-verify now py_compiles app .py files after edits (truncated files fail in verify, not on your screen). Exploration budget: after 8 read-only calls without an edit, watchdog nudges the model to edit or ask instead of reading forever.
+
 ## 1.7.8 — 2026-12-31
 
 - **launch_app** tool: detached GUI launch + alive-after-5s smoke test (run_command blocked on GUI apps and the watchdog killed them, confusing the model). Empty path auto-repair also seeds from the single .py file in the folder. Prompt: stop exploring, edit.
