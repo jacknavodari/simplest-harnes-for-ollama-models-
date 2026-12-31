@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.2"
+__version__ = "1.8.3"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -2532,10 +2532,18 @@ def tool_launch_app(args):
     kw = {}
     if os.name == "nt":
         kw["creationflags"] = 0x08000000 | 0x00000200
+    # Capture output to a log: a console debug build's traceback is
+    # the whole point, DEVNULL was hiding it (2026-12-31).
+    try:
+        os.makedirs(".ohp", exist_ok=True)
+        _log = open(os.path.join(".ohp", "launch.log"), "w",
+                    encoding="utf-8", errors="replace")
+    except Exception:
+        _log = subprocess.DEVNULL
     try:
         proc = subprocess.Popen(cmd, shell=True,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, **kw)
+                                stdout=_log, stderr=subprocess.STDOUT,
+                                **kw)
     except Exception as e:
         return f"Error: could not launch {cmd}: {e}"
     time.sleep(max(1.0, min(wait_s, 30.0)))
@@ -2551,13 +2559,24 @@ def tool_launch_app(args):
             if exe.lower() in (r.stdout or "").lower():
                 alive = True
                 note = " (bootloader handed off, app process running)"
+    _tail = ""
+    try:
+        if _log is not subprocess.DEVNULL:
+            _log.flush()
+        _tail = open(os.path.join(".ohp", "launch.log"),
+                     encoding="utf-8", errors="replace").read()[-1500:]
+    except Exception:
+        pass
     result = (f"Launched {cmd} pid={proc.pid}: "
               + (f"ALIVE after {wait_s:g}s{note} - window should be "
                  "visible; ask the user to confirm they see it."
                  if alive else
                  f"EXITED within {wait_s:g}s (code {proc.returncode}) - "
                  "it crashed on startup. Check its log file / run the "
-                 "console debug build to see the error."))
+                 "console debug build to see the error.")
+              + (f"\n--- launch.log tail ---\n{_tail.strip()}"
+                 if _tail.strip() else
+                 "\n(no output captured - crash before any print)"))
     if alive and args.get("kill_after"):
         try:
             if os.name == "nt":

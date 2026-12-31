@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.3 — 2026-12-31
+
+- launch_app captures stdout/stderr to .ohp/launch.log and returns the tail - console debug tracebacks are no longer discarded.
+
 ## 1.8.2 — 2026-12-31
 
 - Watchdog no longer kills deliberate wait/poll commands (Start-Sleep, timeout /t, sleep, ping -n) - build polling works.
