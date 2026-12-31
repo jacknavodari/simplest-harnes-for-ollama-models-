@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.7.5"
+__version__ = "1.7.6"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1376,6 +1376,16 @@ def unfinished_work(content, edits_made, edited_paths=None):
                 return f"{os.path.basename(str(path))} has an EMPTY <style> - no CSS written yet"
             if "<script" not in low and "<body" in low:
                 return f"{os.path.basename(str(path))} has no <script> at all - an app needs its JavaScript"
+        if str(path).lower().endswith(".py") and re.search(
+                r"customtkinter|tkinter|PyQt|PySide|wx\.", text):
+            if not re.search(r"mainloop\s*\(|\.exec\s*\(|"
+                             r"if __name__\s*==\s*['\"]__main__['\"]",
+                             text):
+                return (f"{os.path.basename(str(path))} is a GUI app "
+                        "with NO entry point - no mainloop() and no "
+                        "__main__ block, so the exe starts and exits "
+                        "silently. Add: if __name__ == '__main__': "
+                        "app = App(); app.mainloop()")
         if re.search(r"\b(TODO|FIXME|lorem ipsum)\b|placeholder(?!\s*=)", text, re.I):
             return f"{os.path.basename(str(path))} still contains placeholder/TODO content"
     if edits_made and _UNFINISHED_RE.search(content or ""):
@@ -1393,8 +1403,24 @@ def _continue_nudge(reason):
             "insert_before/append_file - never one giant file write.")
 
 
+_RECENT_CALLS = []
+
+
 def exec_tool(name, args):
     """Look up a tool by name in the registry and execute it with the given args."""
+    # Watchdog loop breaker (Ionel 2026-12-31): the model sent empty
+    # read_file/run_command calls over and over. Identical call 3x =
+    # stop it and force a different approach.
+    _sig = name + ":" + json.dumps(args or {}, sort_keys=True,
+                                   ensure_ascii=False, default=str)
+    _RECENT_CALLS.append(_sig)
+    del _RECENT_CALLS[:-12]
+    if _RECENT_CALLS.count(_sig) >= 3:
+        _RECENT_CALLS.clear()
+        return (f"Error: watchdog loop breaker - you called {name} "
+                "with the SAME arguments 3 times. STOP repeating it. "
+                "Read the previous result, change approach, or use "
+                "ask_user if you are stuck.")
     entry = TOOL_REGISTRY.get(name)
     if not entry:
         return f"Error: unknown tool '{name}'"
@@ -1406,8 +1432,11 @@ def exec_tool(name, args):
                if not (args or {}).get(r) and (args or {}).get(r) != 0]
     if missing:
         example = {r: "..." for r in entry.get("required", [])}
-        return (f"Error: {name} needs argument(s): {', '.join(missing)}. "
-                f"Retry ONCE like this: {name}({example}) with real values.")
+        return (f"Error: {name} needs argument(s): {', '.join(missing)} - "
+                f"you sent EMPTY arguments. Write them explicitly, "
+                f"e.g. {name}({example}) with real values from the "
+                "conversation (file names you already saw). Do NOT "
+                "send another empty call.")
     # Destructive shell commands need a human yes, even though delete_file
     # and delete_directory already ask inside their own implementations.
     if name == "run_command":
@@ -2241,6 +2270,20 @@ def _extract_file_from_cmd(cmd):
 )
 def tool_run_command(args):
     cmd = args["command"].strip()
+    # 'python is not recognized' auto-repair: resolve the real
+    # python.exe and rewrite the command instead of failing.
+    _m = re.match(r"^(python3?|py|pip3?)\b", cmd, re.IGNORECASE)
+    if _m and os.name == "nt" and not shutil.which(_m.group(1)):
+        import glob as _glob
+        _cands = sorted(_glob.glob(os.path.join(
+            os.environ.get("LOCALAPPDATA", ""), "Programs", "Python",
+            "Python3*", "python.exe")), reverse=True)
+        if _cands:
+            _py = _cands[0]
+            if _m.group(1).lower().startswith("pip"):
+                cmd = f'"{_py}" -m pip' + cmd[_m.end():]
+            else:
+                cmd = f'"{_py}"' + cmd[_m.end():]
     # Watchdog guard: whole-drive scans hang silently for minutes
     # (Ionel, 2026-12-31: `where /R C:\ python.exe` sat idle forever).
     if re.search(r"\bwhere\s+/r\s+[a-z]:\\?\s", cmd, re.IGNORECASE) or \
