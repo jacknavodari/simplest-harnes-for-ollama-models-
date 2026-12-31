@@ -66,6 +66,12 @@ def init_core(confirm_handler=None, ask_handler=None):
 
 def default_model():
     models = agent.list_all_models()
+    # Ionel's pick: qwen4:latest first when present (2026-12-31),
+    # then any tools-capable model, then whatever exists.
+    for want in ("qwen4:latest", "qwen4"):
+        hit = next((m for m in models if m.get("full") == want), None)
+        if hit:
+            return hit["full"]
     chosen = next((m for m in models
                    if m.get("tools") and not m.get("embedding")),
                   models[0] if models else None)

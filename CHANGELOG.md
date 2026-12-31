@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.4 — 2026-12-31
+
+- GUI default model is now qwen4:latest when present.
+
 ## 1.8.3 — 2026-12-31
 
 - launch_app captures stdout/stderr to .ohp/launch.log and returns the tail - console debug tracebacks are no longer discarded.
