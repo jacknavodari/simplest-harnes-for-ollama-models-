@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.0"
+__version__ = "1.8.1"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1505,6 +1505,13 @@ def exec_tool(name, args):
             args = dict(args or {}, path=_last)
     if (args or {}).get("path"):
         globals()["_LAST_FILE_PATH"] = str(args["path"])
+    # Sensible defaults for empty calls the model keeps sending:
+    if name == "check_command" and not args.get("command"):
+        args["command"] = "python"
+    if name == "search_files" and not args.get("query"):
+        args["query"] = "def |class "
+    if name == "list_directory" and not args.get("path"):
+        args["path"] = "."
     missing = [r for r in entry.get("required", [])
                if not (args or {}).get(r) and (args or {}).get(r) != 0]
     if missing:

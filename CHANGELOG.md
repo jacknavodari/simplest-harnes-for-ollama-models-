@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.1 — 2026-12-31
+
+- Empty check_command/search_files/list_directory calls get sensible defaults (python / def|class / .) instead of erroring; loop breaker confirmed working in the wild.
+
 ## 1.8.0 — 2026-12-31
 
 - The "harness of harnesses" release, built from every real failure: central tool-call repair pipeline (JSON-string args, alias keys filename/cmd, empty args), instant parse feedback after every .py edit, persistent plan checklist (.ohp/plan.md) enforced by the completion guard, and eval_harness.py - 11 fake-model scenarios encoding Ionel's actual failures, run in CI before every exe release.
