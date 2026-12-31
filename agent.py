@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.7.9"
+__version__ = "1.8.0"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1359,10 +1359,40 @@ _UNFINISHED_RE = re.compile(
     re.IGNORECASE)
 
 
+def write_plan_checklist(title, steps):
+    """Persist the agreed plan as a checklist the completion guard
+    enforces. Survives restarts; user can read/edit it too."""
+    try:
+        os.makedirs(".ohp", exist_ok=True)
+        with open(os.path.join(".ohp", "plan.md"), "w",
+                  encoding="utf-8") as f:
+            f.write(f"# Plan: {title}\n\n")
+            for s in steps:
+                f.write(f"- [ ] {s}\n")
+        return True
+    except Exception:
+        return False
+
+
+def plan_open_steps():
+    try:
+        text = open(os.path.join(".ohp", "plan.md"),
+                    encoding="utf-8").read()
+    except Exception:
+        return []
+    return [ln[6:].strip() for ln in text.splitlines()
+            if ln.strip().startswith("- [ ]")]
+
+
 def unfinished_work(content, edits_made, edited_paths=None):
     """Why the model must not stop yet, or None. Small local models love
     writing part of an app, announcing the rest, and ending the turn.
     The harness pushes back instead of accepting half an app."""
+    open_steps = plan_open_steps() if edits_made else []
+    if open_steps:
+        return ("plan checklist still has open steps: "
+                + "; ".join(open_steps[:4])
+                + " - do them, then mark them [x] in .ohp/plan.md")
     missing = [f for f in sorted(_PLANNED_FILES) if not os.path.exists(f)]
     if missing:
         return ("these planned files do not exist yet: "
@@ -1447,6 +1477,20 @@ def exec_tool(name, args):
     if blocked:
         log_event("tool_denied", tool=name, mode=PERMISSION_MODE)
         return blocked
+    # Tool-call repair pipeline: small models send args as JSON
+    # strings, wrong key names, or empty. Repair centrally so every
+    # tool benefits, instead of erroring turn after turn.
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {}
+    args = dict(args or {})
+    for _alias, _real in (("filename", "path"), ("file", "path"),
+                          ("cmd", "command"), ("shell", "command"),
+                          ("query_text", "query"), ("text", "content")):
+        if _real not in args and _alias in args:
+            args[_real] = args.pop(_alias)
     # Empty-args auto-repair: small models keep sending {} for
     # read_file/file_exists. If exactly the path is missing and we
     # know the last file touched, fill it instead of erroring.
@@ -1501,6 +1545,17 @@ def exec_tool(name, args):
         result = entry["fn"](args)
         if name in _MUTATING_TOOLS:
             globals()["_READONLY_STREAK"] = 0
+            _p = str((args or {}).get("path") or "")
+            if _p.lower().endswith(".py") and os.path.isfile(_p) \
+                    and isinstance(result, str) \
+                    and not result.startswith("Error"):
+                try:
+                    compile(open(_p, encoding="utf-8",
+                                 errors="replace").read(), _p, "exec")
+                except SyntaxError as _se:
+                    result += (f"\n[verify] {_p} does NOT parse: "
+                               f"{_se.msg} at line {_se.lineno}. Fix "
+                               "this NOW before anything else.")
         elif name in ("read_file", "list_directory", "search_files",
                       "file_exists"):
             globals()["_READONLY_STREAK"] = \

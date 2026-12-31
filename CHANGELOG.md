@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.0 — 2026-12-31
+
+- The "harness of harnesses" release, built from every real failure: central tool-call repair pipeline (JSON-string args, alias keys filename/cmd, empty args), instant parse feedback after every .py edit, persistent plan checklist (.ohp/plan.md) enforced by the completion guard, and eval_harness.py - 11 fake-model scenarios encoding Ionel's actual failures, run in CI before every exe release.
+
 ## 1.7.9 — 2026-12-31
 
 - Auto-verify now py_compiles app .py files after edits (truncated files fail in verify, not on your screen). Exploration budget: after 8 read-only calls without an edit, watchdog nudges the model to edit or ask instead of reading forever.
