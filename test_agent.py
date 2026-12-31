@@ -440,7 +440,7 @@ class TestRelevantTools(unittest.TestCase):
         self.assertIn("run_command", names)
         self.assertNotIn("github_repos", names)
         self.assertNotIn("web_search", names)
-        self.assertLess(len(names), 25)
+        self.assertLess(len(names), 27)  # core grew: find_python, launch_app
 
     def test_github_turn_adds_github_group(self):
         names = agent.select_tool_names("check github issues and push")

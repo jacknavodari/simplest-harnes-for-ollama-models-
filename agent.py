@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.7.7"
+__version__ = "1.7.8"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -324,7 +324,7 @@ _CORE_TOOLS = {
     "plan_edit", "read_file", "edit_file", "create_file", "append_file",
     "insert_after", "insert_before", "diff_preview", "list_directory", "search_files",
     "file_exists", "run_command", "restore_file", "ask_user", "spawn_worker",
-    "find_python", "fix_python_path", "check_command",
+    "find_python", "fix_python_path", "check_command", "launch_app",
 }
 _TOOL_GROUPS = {
     "files": {
@@ -579,7 +579,11 @@ def system_with_memory(system_prompt):
             "yourself, deliver working. Long silent builds "
             "(PyInstaller, pip): redirect output to a log file and "
             "poll it, or the watchdog kills them. Python not on "
-            "PATH: use find_python, do not scan the drive."
+            "PATH: use find_python, do not scan the drive. Launch "
+            "GUI apps ONLY with launch_app (detached + alive check) - "
+            "run_command blocks on GUI apps and the watchdog kills "
+            "them. Stop exploring and EDIT: you already have the "
+            "file content in history, re-reading wastes turns."
             "\nNever try to write a whole app in one call, and never stop "
             "between steps - keep adding sections in the same turn "
             "until the app is complete and runs.")
@@ -1441,6 +1445,11 @@ def exec_tool(name, args):
     # know the last file touched, fill it instead of erroring.
     if name in ("read_file", "file_exists") and not (args or {}).get("path"):
         _last = globals().get("_LAST_FILE_PATH")
+        if not _last:
+            _pys = [f for f in os.listdir(".")
+                    if f.endswith(".py") and f != "agent.py"]
+            if len(_pys) == 1:
+                _last = _pys[0]
         if _last:
             args = dict(args or {}, path=_last)
     if (args or {}).get("path"):
@@ -2410,6 +2419,71 @@ def tool_run_command(args):
         output += f"\n[stderr] {stderr}"
     output = output.strip() if output else "(no output)"
     return output
+
+
+@tool(
+    name="launch_app",
+    description=("Launch a GUI app/exe DETACHED and check it stays "
+                 "alive (smoke test). Use this instead of run_command "
+                 "for GUI apps - run_command blocks and the watchdog "
+                 "kills silent GUI processes. Returns pid + alive "
+                 "after wait; set kill_after to close it after test."),
+    params={
+        "command": {"type": "string",
+                    "description": "Exe or command to launch, e.g. dist\\App.exe"},
+        "wait_seconds": {"type": "number",
+                         "description": "Seconds to wait before alive check (default 5)"},
+        "kill_after": {"type": "boolean",
+                       "description": "Kill the app after the check"},
+    },
+    required=["command"]
+)
+def tool_launch_app(args):
+    cmd = str(args.get("command") or "").strip()
+    try:
+        wait_s = float(args.get("wait_seconds") or 5)
+    except (TypeError, ValueError):
+        wait_s = 5.0
+    kw = {}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000 | 0x00000200
+    try:
+        proc = subprocess.Popen(cmd, shell=True,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, **kw)
+    except Exception as e:
+        return f"Error: could not launch {cmd}: {e}"
+    time.sleep(max(1.0, min(wait_s, 30.0)))
+    alive = proc.poll() is None
+    # PyInstaller onefile: bootloader exits, child continues - also
+    # check by image name on Windows.
+    note = ""
+    if not alive and os.name == "nt":
+        exe = os.path.basename(cmd.strip('"').split()[0])
+        if exe.lower().endswith(".exe"):
+            r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {exe}"],
+                               capture_output=True, text=True)
+            if exe.lower() in (r.stdout or "").lower():
+                alive = True
+                note = " (bootloader handed off, app process running)"
+    result = (f"Launched {cmd} pid={proc.pid}: "
+              + (f"ALIVE after {wait_s:g}s{note} - window should be "
+                 "visible; ask the user to confirm they see it."
+                 if alive else
+                 f"EXITED within {wait_s:g}s (code {proc.returncode}) - "
+                 "it crashed on startup. Check its log file / run the "
+                 "console debug build to see the error."))
+    if alive and args.get("kill_after"):
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID",
+                                str(proc.pid)], capture_output=True)
+            else:
+                proc.kill()
+            result += " Killed after test."
+        except Exception:
+            pass
+    return result
 
 
 @tool(

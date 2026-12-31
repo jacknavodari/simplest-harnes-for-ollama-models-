@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.8 — 2026-12-31
+
+- **launch_app** tool: detached GUI launch + alive-after-5s smoke test (run_command blocked on GUI apps and the watchdog killed them, confusing the model). Empty path auto-repair also seeds from the single .py file in the folder. Prompt: stop exploring, edit.
+
 ## 1.7.7 — 2026-12-31
 
 - Empty tool arguments auto-repaired: read_file/file_exists with no path reuse the last file touched instead of erroring in a loop. Unix heredoc (<<) in cmd commands blocked with guidance. Completion guard now compiles edited .py files - truncated/broken files (music_player.py ended mid-class) block "done".
