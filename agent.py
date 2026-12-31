@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.5"
+__version__ = "1.8.6"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -324,7 +324,8 @@ _CORE_TOOLS = {
     "plan_edit", "read_file", "edit_file", "create_file", "append_file",
     "insert_after", "insert_before", "diff_preview", "list_directory", "search_files",
     "file_exists", "run_command", "restore_file", "ask_user", "spawn_worker",
-    "find_python", "fix_python_path", "check_command", "launch_app",
+    "find_python", "fix_python_path", "check_command", "launch_app",
+
     "make_app_env",
 }
 _TOOL_GROUPS = {
@@ -1490,10 +1491,21 @@ def exec_tool(name, args):
         except Exception:
             args = {}
     args = dict(args or {})
+    # Resolve schema params for this tool so we don't remap a name the tool
+    # actually expects (e.g. base64_codec/json_format use 'text', not 'content').
+    _schema_props = {}
+    for _t in TOOLS:
+        _fn = (_t.get("function") or {})
+        if _fn.get("name") == name:
+            _schema_props = (_fn.get("parameters") or {}).get("properties") or {}
+            break
     for _alias, _real in (("filename", "path"), ("file", "path"),
                           ("cmd", "command"), ("shell", "command"),
                           ("query_text", "query"), ("text", "content")):
         if _real not in args and _alias in args:
+            # Don't remap when the tool genuinely takes the alias name.
+            if _alias in _schema_props and _real not in _schema_props:
+                continue
             args[_real] = args.pop(_alias)
     # Empty-args auto-repair: small models keep sending {} for
     # read_file/file_exists. If exactly the path is missing and we
@@ -1514,6 +1526,8 @@ def exec_tool(name, args):
         args["command"] = "python"
     if name == "search_files" and not args.get("query"):
         args["query"] = "def |class "
+    if name == "search_files" and not args.get("path"):
+        args["path"] = "."
     if name == "list_directory" and not args.get("path"):
         args["path"] = "."
     missing = [r for r in entry.get("required", [])
@@ -1898,7 +1912,18 @@ def tool_create_file(args):
     content = args["content"]
     ok, msg = validate_written_file(path, content)
     if not ok:
-        return f"Error: {msg} — will not write broken content to {path}"
+        hint = ""
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as _f:
+                    _orig = _f.read()
+                _orig_ok, _orig_msg = validate_written_file(path, _orig)
+                if not _orig_ok:
+                    hint = (f" The original file was ALREADY broken ({_orig_msg}). "
+                            "You must fix ALL syntax errors in one write (provide the full corrected content via create_file, or a single edit_file that leaves the file fully valid).")
+            except Exception:
+                pass
+        return f"Error: {msg} — will not write broken content to {path}.{hint}"
     existed = os.path.exists(path)
     if existed:
         blocked = guard_plan(path)
@@ -2048,9 +2073,17 @@ def tool_read_file(args):
                 return content
         except Exception:
             pass
-        # Return summary instead of re-reading full content
+                # Return summary instead of re-reading full content
         lines = content.count('\n') + 1
-        return f"[Already read {entry['read_count']}x] {os.path.basename(path)}: {len(content):,} chars, {lines} lines. Content is in your message history above — use it directly instead of re-reading."
+        rc = entry['read_count']
+        if rc >= 3:
+            return (f"Error: STOP. You already read {os.path.basename(path)} {rc} times. "
+                    f"The full content ({len(content):,} chars, {lines} lines) is ALREADY in your message history. "
+                    "Do NOT call read_file again. To modify it, call plan_edit then edit_file with old_text copied EXACTLY from the file content you already have. "
+                    "To inspect it, use search_files for a specific string.")
+        return (f"[Already read {rc}x] {os.path.basename(path)}: {len(content):,} chars, {lines} lines. "
+                "Content is in your message history above - use it directly instead of re-reading. "
+                "Do NOT read again; use edit_file with exact old_text from that content.")
     # First read — cache it
     content = read_any_file(path)
     try:
@@ -2095,13 +2128,24 @@ def tool_edit_file(args):
         hint_msg = ""
         if hints:
             hint_msg = f"\nClose matches found:\n" + "\n".join(hints[:5])
-            hint_msg += "\n\nUse EXACT text from the file (copy from read_file output)."
-        return f"Error: text not found in {os.path.basename(path)}.{hint_msg}"
+            hint_msg += "\n\nUse EXACT text from the file (copy from read_file output). TIP: use search_files to locate the exact line, then copy 3-8 lines of exact context as old_text."
+        return f"Error: text not found in {os.path.basename(path)}.{hint_msg} TIP: call search_files to find the function/line, then use a small unique old_text copied exactly."
     count = content.count(old_text)
     new_content = content.replace(old_text, new_text)
     ok, msg = validate_written_file(path, new_content)
     if not ok:
-        return f"Error: {msg} — will not write broken content to {path}"
+        hint = ""
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as _f:
+                    _orig = _f.read()
+                _orig_ok, _orig_msg = validate_written_file(path, _orig)
+                if not _orig_ok:
+                    hint = (f" The original file was ALREADY broken ({_orig_msg}). "
+                            "You must fix ALL syntax errors in one write (provide the full corrected content via create_file, or a single edit_file that leaves the file fully valid).")
+            except Exception:
+                pass
+        return f"Error: {msg} — will not write broken content to {path}.{hint}"
     backup_path = backup_file(path)
     with open(path, "w", encoding="utf-8", errors="replace") as f:
         f.write(new_content)
@@ -2426,7 +2470,8 @@ def tool_run_command(args):
         timeout_s = 300.0
     proc = subprocess.Popen(
         cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, start_new_session=(os.name != "nt"),
+        text=True, encoding="utf-8", errors="replace",
+        start_new_session=(os.name != "nt"),
     )
 
     def _kill_tree():

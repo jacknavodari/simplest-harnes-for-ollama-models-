@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.6 — 2026-12-31
+
+- Ionel's local updates merged: alias repair no longer remaps names a tool genuinely takes (text vs content), search_files defaults path, broken-write errors explain when the original was already broken, read_file hard-stops at 3 re-reads, edit_file not-found hints, utf-8 command output.
+
 ## 1.8.5 — 2026-12-31
 
 - **make_app_env**: per-app .venv inside the app folder with packages installed; prompt requires it for every Python app, run/build with the venv python only.
