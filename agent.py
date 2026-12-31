@@ -603,6 +603,9 @@ def trim_messages(messages, model=None, budget_scale=1.0):
         ctx = 8192
     # ~4 chars/token; reserve ~45% for system+schemas+output
     budget = int(min(HISTORY_CHARS, ctx * 2.2) * budget_scale)
+    # The system prompt rides along too: count it, or a big-RAM machine
+    # (large ctx) trims to budget + system and overshoots (CI, 2026-12-31).
+    budget -= sum(len(str(m.get("content") or "")) for m in system)
     budget = max(3000, budget)
     chosen, used = [], 0
     for message in reversed(rest):
