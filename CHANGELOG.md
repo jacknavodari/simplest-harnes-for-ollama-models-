@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.2 — 2026-12-31
+
+- **Plan mode is now collaborative**: the model no longer dumps a finished plan. It asks one question at a time with ask_user (options), locks in each answer, adapts when you ask back or change direction, then presents the numbered plan and asks execute-or-change before calling it final. Tools are forced on in plan mode so ask_user is always available. Works in GUI, web, CLI.
+
 ## 1.7.1 — 2026-12-31
 
 - GUI: **Execute plan** button - one click from plan mode to doing (switches to ask mode so each mutating step is approved, then tells the agent to execute the plan from the conversation).

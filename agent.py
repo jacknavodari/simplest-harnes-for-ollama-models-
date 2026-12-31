@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.7.1"
+__version__ = "1.7.2"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -568,6 +568,24 @@ def system_with_memory(system_prompt):
             "\nNever try to write a whole app in one call, and never stop "
             "between steps - keep adding sections in the same turn "
             "until the app is complete and runs.")
+    if PERMISSION_MODE == "plan":
+        out += (
+            "\n\nPLAN MODE - you and the user build the plan TOGETHER. "
+            "You cannot change anything yet (read-only tools only). "
+            "Do NOT dump a finished plan in one go. Instead: "
+            "(1) look at the project first if needed; "
+            "(2) ask the user ONE question at a time with ask_user "
+            "(2-4 short options) about every choice that changes the "
+            "result - goal, scope, design, approach, what to avoid; "
+            "(3) after each answer, say briefly what it locks in and "
+            "ask the next question; the user may also ask you "
+            "questions or change direction - adapt, do not restart; "
+            "(4) when the choices are settled, present the full "
+            "numbered plan (steps, files, order, how each step is "
+            "verified) and ask with ask_user: execute this plan, or "
+            "change something? Only call the plan final when the user "
+            "confirms it. If the user says execute, remind them to "
+            "switch mode to ask/auto (or press Execute plan in the GUI).")
     summary = load_summary()
     if summary:
         out += "\n\nSummary of earlier conversation:\n" + summary
@@ -3412,6 +3430,8 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True,
     """chat() with one automatic retry when Ollama drops the connection
     (WinError 10054 / connection reset - usually the model runner
     crashed or ran out of memory mid-generation)."""
+    if PERMISSION_MODE == "plan":
+        use_tools = True  # ask_user must be available for planning Q&A
     try:
         return _chat_once(model, messages, use_tools, stream_to_stdout,
                           on_start, on_token, tools)

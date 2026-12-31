@@ -68,6 +68,13 @@ chars = sum(len(m["content"]) for m in trimmed)
 check("history trims inside context budget", chars < 26000, f"{chars} chars")
 
 # 5. Blood support present and graceful without Blood installed
+agent.set_permission_mode("plan")
+_plan_sys = agent.system_with_memory("x")
+check("plan mode: collaborative Q&A guidance",
+      "PLAN MODE" in _plan_sys and "ONE question at a time" in _plan_sys
+      and "ask_user" in _plan_sys)
+check("plan mode: ask_user in core tools", "ask_user" in agent._CORE_TOOLS)
+agent.set_permission_mode("auto")
 check("blood tools registered",
       "blood_check" in agent.TOOL_REGISTRY and "blood_guide" in agent.TOOL_REGISTRY)
 check("model told about Blood in system prompt",
