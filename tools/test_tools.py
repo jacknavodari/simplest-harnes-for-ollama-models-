@@ -6,7 +6,8 @@ import re, subprocess, sys, os
 def tool_run_tests(args):
     folder = os.path.abspath(args.get("folder") or ".")
     if any(f.startswith("test_") and f.endswith(".py") for f in os.listdir(folder)):
-        cmd = [sys.executable, "-m", "unittest", "discover", "-v"]
+        py = sys.executable if not getattr(sys, "frozen", False) else (__import__("shutil").which("python") or sys.executable)
+        cmd = [py, "-m", "unittest", "discover", "-v"]
     elif os.path.exists(os.path.join(folder, "package.json")):
         cmd = ["npm", "test", "--silent"]
     else:

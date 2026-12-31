@@ -38,7 +38,9 @@ def _start_worker():
     _stop_worker()
     _q = queue.Queue()
     _worker = subprocess.Popen(
-        [sys.executable, "-u", _WORKER_PATH],
+        [(sys.executable if not getattr(sys, "frozen", False)
+          else (__import__("shutil").which("python") or sys.executable)),
+         "-u", _WORKER_PATH],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,

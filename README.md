@@ -22,6 +22,17 @@ Double-click `agent.bat` or run in terminal:
 python agent.py
 ```
 
+Or the native GUI window (no console window hanging behind it):
+
+```sh
+ohp-gui.bat          (or double-click ohp_gui.pyw)
+```
+
+The GitHub release also ships `OHP-GUI.exe` - same window, no Python
+needed (Ollama still required). Same tools, memory and session as
+CLI/web; model picker, folder picker, plan/ask/auto mode, Stop and
+mid-task steering (Send becomes Steer while it works).
+
 Or start the web UI:
 
 ```sh

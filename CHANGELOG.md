@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.7.0 — 2026-12-31
+
+- **OHP GUI**: native window (`ohp_gui.pyw` / `ohp-gui.bat`), no CLI
+  console hanging in the background and no console flashes from
+  commands the agent runs (CREATE_NO_WINDOW). Same core as CLI/web:
+  113 tools, streaming, model + folder pickers, plan/ask/auto mode,
+  Stop, mid-task steering, ask_user and destructive-confirm dialogs.
+- **OHP-GUI.exe** in the GitHub release (PyInstaller, windowed,
+  built by GitHub Actions on Windows): no Python needed, Ollama
+  still required. python_exec/run_tests use system Python when frozen.
+
 ## 1.6.0 — 2026-12-30
 
 - **Subagents**: the main agent is the capo/jupan - it splits big jobs

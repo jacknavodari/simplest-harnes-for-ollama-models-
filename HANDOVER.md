@@ -112,6 +112,8 @@ big model reviews — both local).
 
 ## Session log (newest first, one line each)
 
+- 2026-12-31 — v1.7.0: OHP GUI clone (ohp_gui.pyw + ohp-gui.bat, native Tk window, no console hanging behind it, CREATE_NO_WINDOW for child commands; same core/tools/session as CLI+web) + OHP-GUI.exe release built by .github/workflows/release-exe.yml (PyInstaller windowed onefile on windows-latest, tag v* or manual dispatch). Verified here: GUI turn loop with fake model (tool+verify+done), real Tk window under Xvfb, 41 unit tests, verify_e2e ALL PASS. Ionel's retest pending: double-click exe, no black window, one coding prompt with his model.
+
 - 2026-12-28 — v1.5.5: context overflow (auto num_ctx, budget trim, retry).
 - 2026-12-28 — v1.5.4: Blood support (blood_check/guide, template, auto-verify).
 - 2026-12-28 — v1.5.3: steering (CLI !msg, web Steer button).

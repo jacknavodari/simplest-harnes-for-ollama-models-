@@ -81,7 +81,7 @@ def _run_tests(module_name, code, tests, timeout=60):
             f.write(tests)
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "unittest", "-q"],
+                [(sys.executable if not getattr(sys, "frozen", False) else (__import__("shutil").which("python") or sys.executable)), "-m", "unittest", "-q"],
                 cwd=td, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return False, f"tests timed out after {timeout}s"

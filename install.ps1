@@ -57,4 +57,5 @@ Write-Host ""
 Write-Host "OHP installed. Open a NEW terminal in any folder and run:" -ForegroundColor Green
 Write-Host "  ohp          (CLI)"
 Write-Host "  ohp --web    (web UI, opens your browser)"
+Write-Host "  ohp-gui.bat  (native GUI window, no console)"
 Write-Host "Each folder keeps its own conversation in .ohp\ - add an AGENT.md to a folder for project instructions."
