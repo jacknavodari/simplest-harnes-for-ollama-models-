@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.14 — 2027-01-01
+
+- Payload always contains a user message (fixes Jinja "No user query found" 500 after trimming). Bare hf.co/model reference fills empty run_command as ollama pull.
+
 ## 1.8.13 — 2027-01-01
 
 - Empty run_command is filled from a command the user pasted (ollama run/pull, pip install, npm, git). Prompt: run pasted commands directly; ask_user about unknown terms instead of exploring the disk.

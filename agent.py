@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.13"
+__version__ = "1.8.14"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1478,11 +1478,17 @@ def _command_from_user_text(text):
         return ""
     m = re.search(
         r"\b(ollama\s+(?:run|pull|create|show|list|rm)\s+\S+"
+        r"|hf\.co/\S+"
         r"|pip\s+install\s+[\w\-\[\],. ]+"
         r"|npm\s+(?:install|run)\s+\S+"
         r"|git\s+(?:clone|pull|push|status)\s*\S*)",
         str(text))
-    return m.group(1).strip() if m else ""
+    if not m:
+        return ""
+    cmd = m.group(1).strip()
+    if cmd.startswith("hf.co/"):
+        cmd = "ollama pull " + cmd
+    return cmd
 
 
 def exec_tool(name, args):
@@ -4039,9 +4045,17 @@ def _chat_once(model, messages, use_tools=True, stream_to_stdout=True, on_start=
     on_token, if given, is called with each content delta as it arrives
     (the web UI uses it to stream tokens to the browser).
     If use_tools is False, omit tools from the request."""
+    _msgs = trim_messages(messages, model)
+    if not any(m.get("role") == "user" for m in _msgs):
+        # Some model templates crash (Jinja 'No user query found',
+        # Ionel 2027-01-01) when trimming dropped every user turn.
+        _last_user = next((m for m in reversed(messages or [])
+                           if m.get("role") == "user"), None)
+        _msgs = _msgs + [_last_user or
+                         {"role": "user", "content": "continue"}]
     payload = {
         "model": model,
-        "messages": trim_messages(messages, model),
+        "messages": _msgs,
         "stream": True,
         "keep_alive": KEEP_ALIVE,
         "options": {**model_profile(model),
