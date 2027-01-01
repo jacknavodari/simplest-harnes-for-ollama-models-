@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.13 — 2027-01-01
+
+- Empty run_command is filled from a command the user pasted (ollama run/pull, pip install, npm, git). Prompt: run pasted commands directly; ask_user about unknown terms instead of exploring the disk.
+
 ## 1.8.12 — 2027-01-01
 
 - Steering lands mid-generation: sending steering while the model is busy interrupts generation, injects the steering, and resumes immediately instead of waiting for the turn to end.

@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.12"
+__version__ = "1.8.13"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -595,7 +595,11 @@ def system_with_memory(system_prompt):
             "no scope creep. If you create a file, you MUST wire "
             "it into the app in the same turn or delete it - never "
             "leave orphan files. Finish the asked thing, test it, "
-            "report, stop."
+            "report, stop. If the user pastes an exact command, "
+            "RUN IT with run_command - do not explore folders "
+            "first. If a term/name in the request is unknown to "
+            "you (a tool, harness, app), ask_user what it is "
+            "instead of searching the disk for it."
             "\nNever try to write a whole app in one call, and never stop "
             "between steps - keep adding sections in the same turn "
             "until the app is complete and runs.")
@@ -1467,6 +1471,20 @@ def _continue_nudge(reason):
 _RECENT_CALLS = []
 
 
+def _command_from_user_text(text):
+    """Extract a runnable command the user pasted, e.g.
+    'ollama run hf.co/x add this model' -> 'ollama run hf.co/x'."""
+    if not text:
+        return ""
+    m = re.search(
+        r"\b(ollama\s+(?:run|pull|create|show|list|rm)\s+\S+"
+        r"|pip\s+install\s+[\w\-\[\],. ]+"
+        r"|npm\s+(?:install|run)\s+\S+"
+        r"|git\s+(?:clone|pull|push|status)\s*\S*)",
+        str(text))
+    return m.group(1).strip() if m else ""
+
+
 def exec_tool(name, args):
     """Look up a tool by name in the registry and execute it with the given args."""
     # Watchdog loop breaker (Ionel 2026-12-31): the model sent empty
@@ -1537,6 +1555,13 @@ def exec_tool(name, args):
         args["path"] = "."
     if name == "list_directory" and not args.get("path"):
         args["path"] = "."
+    if name == "run_command" and not args.get("command"):
+        # The user often pastes the exact command (Ionel, 2027-01-01:
+        # "ollama run hf.co/... add this model"). If the model sends
+        # empty run_command, fill it from the user's own message.
+        _cmd = _command_from_user_text(globals().get("_LAST_USER_TEXT", ""))
+        if _cmd:
+            args["command"] = _cmd
     missing = [r for r in entry.get("required", [])
                if not (args or {}).get(r) and (args or {}).get(r) != 0]
     if missing:
@@ -3932,6 +3957,10 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True,
     crashed or ran out of memory mid-generation)."""
     if PERMISSION_MODE == "plan":
         use_tools = True  # ask_user must be available for planning Q&A
+    for _m in reversed(messages or []):
+        if _m.get("role") == "user":
+            globals()["_LAST_USER_TEXT"] = str(_m.get("content") or "")
+            break
     try:
         return _chat_once(model, messages, use_tools, stream_to_stdout,
                           on_start, on_token, tools)
