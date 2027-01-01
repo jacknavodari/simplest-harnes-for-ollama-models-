@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.20 — 2027-01-01
+
+- Empty-path repair extended to insert_before/insert_after/edit_file/append_file: last touched file is filled in.
+
 ## 1.8.19 — 2027-01-01
 
 - Execute plan button removed. In plan mode, when the model asks execute-or-change and the user agrees, GUI switches to AUTO and execution starts in the same turn.

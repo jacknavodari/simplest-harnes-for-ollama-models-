@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.19"
+__version__ = "1.8.20"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1572,7 +1572,9 @@ def exec_tool(name, args):
     # Empty-args auto-repair: small models keep sending {} for
     # read_file/file_exists. If exactly the path is missing and we
     # know the last file touched, fill it instead of erroring.
-    if name in ("read_file", "file_exists") and not (args or {}).get("path"):
+    if name in ("read_file", "file_exists", "insert_before",
+                "insert_after", "edit_file", "append_file") \
+            and not (args or {}).get("path"):
         _last = globals().get("_LAST_FILE_PATH")
         if not _last:
             _pys = [f for f in os.listdir(".")
