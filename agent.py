@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.7"
+__version__ = "1.8.8"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -2046,9 +2046,16 @@ def tool_insert_before(args):
 
 @tool(
     name="read_file",
-    description="Read any file: text, code, .docx, .xlsx, .csv, .pdf, .md, etc.",
+    description=("Read any file: text, code, .docx, .xlsx, .csv, "
+                 ".pdf, .md, etc. For a file you already read, pass "
+                 "start_line/end_line to re-read ONLY that range - "
+                 "range reads are always allowed."),
     params={
-        "path": {"type": "string", "description": "File path to read"}
+        "path": {"type": "string", "description": "File path to read"},
+        "start_line": {"type": "integer",
+                       "description": "First line (1-based) for a range read"},
+        "end_line": {"type": "integer",
+                     "description": "Last line for a range read"}
     },
     required=["path"]
 )
@@ -2056,6 +2063,20 @@ def tool_read_file(args):
     path = os.path.normpath(args["path"])
     if not os.path.exists(path):
         return f"Error: file not found: {path}"
+    # Watchdog exception (Ionel, 2027-01-01): a RANGE read is always
+    # allowed, even after many full reads - the model often needs the
+    # exact lines around an error, and blocking it traps the turn.
+    if args.get("start_line") or args.get("end_line"):
+        try:
+            all_lines = read_any_file(path).splitlines()
+        except Exception as e:
+            return f"Error: could not read {path}: {e}"
+        start = max(1, int(args.get("start_line") or 1))
+        end = min(len(all_lines),
+                  int(args.get("end_line") or start + 60))
+        body = "\n".join(f"{i}: {all_lines[i-1]}"
+                          for i in range(start, end + 1))
+        return f"{os.path.basename(path)} lines {start}-{end}:\n{body}"
     # Check if already read this session
     if path in _READ_HISTORY:
         entry = _READ_HISTORY[path]
@@ -2080,7 +2101,7 @@ def tool_read_file(args):
             return (f"Error: STOP. You already read {os.path.basename(path)} {rc} times. "
                     f"The full content ({len(content):,} chars, {lines} lines) is ALREADY in your message history. "
                     "Do NOT call read_file again. To modify it, call plan_edit then edit_file with old_text copied EXACTLY from the file content you already have. "
-                    "To inspect it, use search_files for a specific string.")
+                    "To inspect exact lines, read_file with start_line/end_line (always allowed), or search_files for a specific string.")
         return (f"[Already read {rc}x] {os.path.basename(path)}: {len(content):,} chars, {lines} lines. "
                 "Content is in your message history above - use it directly instead of re-reading. "
                 "Do NOT read again; use edit_file with exact old_text from that content.")
@@ -2455,6 +2476,12 @@ def tool_run_command(args):
                 "in the project folder, or dir /s on ONE subfolder.")
     # Check if this is reading a file already cached by read_file
     file_path = _extract_file_from_cmd(cmd)
+    # Exception: commands that slice/filter (sed -n, head, tail,
+    # findstr, grep, Select-Object) are range reads - let them run.
+    if re.search(r"sed\s+-n|head|tail|findstr|grep|select-object|"
+                 r"get-content[^|]*-(head|tail|totalcount)",
+                 cmd, re.IGNORECASE):
+        file_path = None
     if file_path and file_path in _READ_HISTORY:
         entry = _READ_HISTORY[file_path]
         entry["read_count"] += 1
@@ -3079,6 +3106,9 @@ def tool_forget_fact(args):
 def tool_search_files(args):
     root = os.path.normpath(args["path"])
     query = args["query"]
+    # Models send regex escapes (dragon\.) but search is literal:
+    # unescape \. \( \) \[ \] so those queries still match.
+    query = re.sub(r"\\([.()\[\]{}+*?^$])", r"\1", query)
     case_sensitive = bool(args.get("case_sensitive", False))
     max_per_file = int(args.get("max_per_file", 10))
     

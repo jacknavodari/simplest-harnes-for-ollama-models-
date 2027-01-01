@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.8 — 2027-01-01
+
+- Watchdog exceptions: read_file range reads (start_line/end_line) always allowed; search_files unescapes regex escapes (dragon\. matches); run_command slicing commands (sed/head/tail/findstr) are not blocked as re-reads.
+
 ## 1.8.7 — 2026-12-31
 
 - Big **AUTO toggle button** in the GUI (green ON by default): edits run without asking every time. Execute plan now switches plan -> AUTO instead of ask.
