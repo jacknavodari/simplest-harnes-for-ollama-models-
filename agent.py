@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.16"
+__version__ = "1.8.17"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1520,6 +1520,21 @@ def exec_tool(name, args):
                 "with the SAME arguments 3 times. STOP repeating it. "
                 "Read the previous result, change approach, or use "
                 "ask_user if you are stuck.")
+    # Hard gate, not a prompt suggestion (Ionel, 2027-01-01: prompt
+    # rules alone were "pacaleli" - tricks). "add this model to X"
+    # with an hf.co reference: no exploring until the model is
+    # pulled and the app config is read.
+    _ut = globals().get("_LAST_USER_TEXT", "")
+    _hf = re.search(r"hf\.co/\S+", _ut)
+    if _hf and "add" in _ut.lower() and name in (
+            "search_files", "list_directory"):
+        return ("Error: watchdog gate - the user asked to ADD model "
+                f"{_hf.group(0)}. Do NOT explore. Exact steps: "
+                f"1) run_command ollama pull {_hf.group(0)} "
+                "2) ask_user where the app keeps its models config "
+                "if you do not know for certain "
+                "3) read that config, add the entry in its existing "
+                "format, verify it parses.")
     entry = TOOL_REGISTRY.get(name)
     if not entry:
         return f"Error: unknown tool '{name}'"

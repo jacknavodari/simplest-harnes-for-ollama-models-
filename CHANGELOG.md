@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.17 — 2027-01-01
+
+- Hard gate: "add hf.co/model to X" blocks search/list exploration and returns exact steps (ollama pull, ask config location if unsure, edit config, verify).
+
 ## 1.8.16 — 2027-01-01
 
 - Before changing another app's config/CLI: read <app> --help and its existing config first; never invent options/keys; model-adding recipe (ollama pull, config entry in existing format, verify parse).
