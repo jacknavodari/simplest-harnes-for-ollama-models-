@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.12 — 2027-01-01
+
+- Steering lands mid-generation: sending steering while the model is busy interrupts generation, injects the steering, and resumes immediately instead of waiting for the turn to end.
+
 ## 1.8.11 — 2027-01-01
 
 - Persistent Ollama recovery: if the server falls mid-turn, OHP retries up to 6 times over several minutes (start server, warm model, resume same turn) before giving up. AGENT_OLLAMA_RETRIES overrides.

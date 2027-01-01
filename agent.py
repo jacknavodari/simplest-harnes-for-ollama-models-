@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.11"
+__version__ = "1.8.12"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -106,8 +106,9 @@ class AgentInterrupted(Exception):
     """Raised when the user stops the agent mid-turn (Esc+X or Ctrl+C).
     Carries whatever partial answer had streamed so far."""
 
-    def __init__(self, partial=""):
+    def __init__(self, partial="", steering=False):
         super().__init__("interrupted by user")
+        self.steering = steering
         self.partial = partial
 
 
@@ -3934,6 +3935,18 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True,
     try:
         return _chat_once(model, messages, use_tools, stream_to_stdout,
                           on_start, on_token, tools)
+    except AgentInterrupted as e:
+        if not e.steering:
+            raise
+        # Inject steering and resume generation immediately.
+        if e.partial:
+            messages.append({"role": "assistant",
+                             "content": e.partial})
+        drain_steering(messages)
+        print("\n[steering received - adjusting now]",
+              file=sys.stderr, flush=True)
+        return chat(model, messages, use_tools, stream_to_stdout,
+                    on_start, on_token, tools)
     except Exception as e:
         if "longer than the context" in str(e) or "context length" in str(e):
             print("\n[context full - trimming history and retrying...]",
@@ -4035,6 +4048,14 @@ def _chat_once(model, messages, use_tools=True, stream_to_stdout=True, on_start=
         while True:
             if _INTERRUPT.is_set():
                 raise AgentInterrupted("".join(content_parts))
+            with _STEER_LOCK:
+                _steer_pending = bool(_STEER_QUEUE)
+            if _steer_pending:
+                # Steering lands NOW, mid-generation (Ionel,
+                # 2027-01-01: steering sent while busy was ignored
+                # until the turn ended).
+                raise AgentInterrupted("".join(content_parts),
+                                       steering=True)
             try:
                 raw_line = resp.readline()
             except TimeoutError:
