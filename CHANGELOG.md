@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.16 — 2027-01-01
+
+- Before changing another app's config/CLI: read <app> --help and its existing config first; never invent options/keys; model-adding recipe (ollama pull, config entry in existing format, verify parse).
+
 ## 1.8.15 — 2027-01-01
 
 - Hard rule: if not 100% sure what the user means (app, folder, file, model), ask_user before exploring or acting; state the uncertainty in the question.

@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.15"
+__version__ = "1.8.16"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -605,7 +605,15 @@ def system_with_memory(system_prompt):
             "and ask_user BEFORE exploring or acting. Guessing "
             "and searching the disk wastes the user's time; one "
             "short question is always cheaper. State what you "
-            "are unsure about in the question."
+            "are unsure about in the question. Before changing "
+            "another app's configuration or using its CLI, READ "
+            "FIRST: run <app> --help and read its existing config "
+            "file (e.g. models.json) to learn the exact format. "
+            "Never invent CLI options or config keys - if --help "
+            "and the config do not show how, ask_user. Adding a "
+            "model to an app usually means: pull it in Ollama, "
+            "then add an entry to the app's models config in its "
+            "existing format, then verify the file still parses."
             "\nNever try to write a whole app in one call, and never stop "
             "between steps - keep adding sections in the same turn "
             "until the app is complete and runs.")
