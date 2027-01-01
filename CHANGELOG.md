@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.15 — 2027-01-01
+
+- Hard rule: if not 100% sure what the user means (app, folder, file, model), ask_user before exploring or acting; state the uncertainty in the question.
+
 ## 1.8.14 — 2027-01-01
 
 - Payload always contains a user message (fixes Jinja "No user query found" 500 after trimming). Bare hf.co/model reference fills empty run_command as ollama pull.

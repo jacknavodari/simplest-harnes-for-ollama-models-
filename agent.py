@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.14"
+__version__ = "1.8.15"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -599,7 +599,13 @@ def system_with_memory(system_prompt):
             "RUN IT with run_command - do not explore folders "
             "first. If a term/name in the request is unknown to "
             "you (a tool, harness, app), ask_user what it is "
-            "instead of searching the disk for it."
+            "instead of searching the disk for it. HARD RULE: if "
+            "you are not 100% sure what the user means - which "
+            "app, which folder, which file, which model - STOP "
+            "and ask_user BEFORE exploring or acting. Guessing "
+            "and searching the disk wastes the user's time; one "
+            "short question is always cheaper. State what you "
+            "are unsure about in the question."
             "\nNever try to write a whole app in one call, and never stop "
             "between steps - keep adding sections in the same turn "
             "until the app is complete and runs.")
