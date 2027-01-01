@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.17"
+__version__ = "1.8.18"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -1610,10 +1610,11 @@ def exec_tool(name, args):
     # and delete_directory already ask inside their own implementations.
     if name == "run_command":
         command = str((args or {}).get("command") or "")
-        if _DESTRUCTIVE_CMD.search(command) and not (
+        if PERMISSION_MODE != "auto" and _DESTRUCTIVE_CMD.search(command) and not (
             _CONFIRM_HANDLER
             and _CONFIRM_HANDLER(f"run destructive command: {command[:160]}")
-        ):
+        ):  # auto = maximum freedom (Ionel, 2027-01-01): modify
+            # and destroy without asking. Ask/plan still confirm.
             log_event("tool_denied", tool=name, command=command[:200])
             return "Error: user denied this destructive command."
     # Work backup (Ionel, 2026-12-31): if a tool fails, the work the

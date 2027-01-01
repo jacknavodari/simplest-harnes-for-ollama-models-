@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.18 — 2027-01-01
+
+- AUTO mode = maximum freedom: destructive commands run without confirmation. Ask/plan modes unchanged.
+
 ## 1.8.17 — 2027-01-01
 
 - Hard gate: "add hf.co/model to X" blocks search/list exploration and returns exact steps (ollama pull, ask config location if unsure, edit config, verify).
