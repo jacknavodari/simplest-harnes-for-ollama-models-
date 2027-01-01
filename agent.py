@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.8"
+__version__ = "1.8.9"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -588,7 +588,13 @@ def system_with_memory(system_prompt):
             "its folder: call make_app_env first (.venv + packages), "
             "then run/build ONLY with the venv python it returns. "
             "Stop exploring and EDIT: you already have the "
-            "file content in history, re-reading wastes turns."
+            "file content in history, re-reading wastes turns. "
+            "STAY FOCUSED: do exactly what the user asked, nothing "
+            "more. No unasked rewrites, no new art/files/features, "
+            "no scope creep. If you create a file, you MUST wire "
+            "it into the app in the same turn or delete it - never "
+            "leave orphan files. Finish the asked thing, test it, "
+            "report, stop."
             "\nNever try to write a whole app in one call, and never stop "
             "between steps - keep adding sections in the same turn "
             "until the app is complete and runs.")
@@ -1565,6 +1571,17 @@ def exec_tool(name, args):
                 _bf.write("\n")
         except Exception:
             pass
+    # Focus guard (Ionel, 2027-01-01): endless range-reads, no edit,
+    # scope creep. At 12 read-only calls without an edit, reads are
+    # BLOCKED until a mutating tool runs.
+    if name in ("read_file", "list_directory", "search_files",
+                "file_exists") and \
+            globals().get("_READONLY_STREAK", 0) >= 12:
+        return ("Error: [watchdog focus] 12 read-only calls without "
+                "an edit. STOP exploring. Do the ONE thing the user "
+                "asked, with what you already have: edit_file now, "
+                "or ask_user if truly stuck. No new files, no "
+                "rewrite, no extra features unless asked.")
     started = time.monotonic()
     try:
         result = entry["fn"](args)
@@ -1585,13 +1602,11 @@ def exec_tool(name, args):
                       "file_exists"):
             globals()["_READONLY_STREAK"] = \
                 globals().get("_READONLY_STREAK", 0) + 1
-            if globals()["_READONLY_STREAK"] >= 8 and isinstance(result, str):
-                globals()["_READONLY_STREAK"] = 0
+            if globals()["_READONLY_STREAK"] == 8 and isinstance(result, str):
                 result += ("\n\n[watchdog] 8 read-only calls without "
                            "an edit. You have enough context - EDIT "
                            "now (edit_file/append_file) or ask_user. "
-                           "Do not read/search again this turn unless "
-                           "an edit fails.")
+                           "Reads get BLOCKED at 12.")
         if not isinstance(result, str):
             result = json.dumps(result, ensure_ascii=False, indent=2) if isinstance(result, (dict, list)) else str(result)
         log_event(

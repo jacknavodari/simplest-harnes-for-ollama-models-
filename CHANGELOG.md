@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.9 — 2027-01-01
+
+- Focus guard: at 12 read-only calls without an edit, reads are blocked until an edit runs. Prompt: do exactly what was asked, no unasked rewrites/new files, created files must be wired in the same turn or deleted.
+
 ## 1.8.8 — 2027-01-01
 
 - Watchdog exceptions: read_file range reads (start_line/end_line) always allowed; search_files unescapes regex escapes (dragon\. matches); run_command slicing commands (sed/head/tail/findstr) are not blocked as re-reads.
