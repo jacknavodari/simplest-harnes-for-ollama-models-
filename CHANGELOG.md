@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.10 — 2027-01-01
+
+- Text tool-call recovery: a printed "**Tool call: name** ```json" block becomes a real tool call. ensure_ollama waits 60s.
+
 ## 1.8.9 — 2027-01-01
 
 - Focus guard: at 12 read-only calls without an edit, reads are blocked until an edit runs. Prompt: do exactly what was asked, no unasked rewrites/new files, created files must be wired in the same turn or deleted.

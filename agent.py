@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.9"
+__version__ = "1.8.10"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -3888,7 +3888,7 @@ def run_benchmark(model):
     print(f"Benchmark {model}: {score}/{len(cases)}")
     return score
 
-def ensure_ollama(wait_s=20):
+def ensure_ollama(wait_s=60):
     """If Ollama is down, try to start `ollama serve` hidden and
     wait for it. Returns True when reachable. (Ionel 2026-12-31:
     Ollama died mid-task and the turn just errored out.)"""
@@ -4090,6 +4090,22 @@ def _chat_once(model, messages, use_tools=True, stream_to_stdout=True, on_start=
         resp.close()
 
     result = {"role": "assistant", "content": "".join(content_parts)}
+    if not tool_calls:
+        # Text tool-call recovery (Ionel, 2027-01-01): after an
+        # Ollama restart the model printed "**Tool call: run_command**
+        # ```json {...}```" as TEXT instead of a real tool call.
+        _m = re.search(
+            r"Tool call:\s*\*?\*?(\w+)\*?\*?\s*```(?:json)?\s*"
+            r"(\{.*?\})\s*```",
+            result["content"], re.DOTALL)
+        if _m:
+            try:
+                _args = json.loads(_m.group(2))
+            except Exception:
+                _args = {}
+            result["tool_calls"] = [{"function": {
+                "name": _m.group(1), "arguments": _args}}]
+            result["content"] = result["content"][:_m.start()].strip()
     if tool_calls:
         tc_list = []
         for i in sorted(tool_calls.keys()):
