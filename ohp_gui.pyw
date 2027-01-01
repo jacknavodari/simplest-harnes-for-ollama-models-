@@ -467,6 +467,11 @@ def main():
             ev["box"]["answer"] = messagebox.askyesno(
                 "OHP - allow?", f"Model wants to {ev['what']}. Allow?")
             ev["done"].set()
+        elif kind == "mode_auto":
+            mode_var.set("auto")
+            refresh_auto()
+            append("\n  [plan agreed - AUTO, executing]\n", "tool")
+            status("Plan agreed - executing in AUTO.")
         elif kind == "ask":
             answer = ask_dialog(ev["question"], ev["options"])
             ev["box"]["answer"] = answer
