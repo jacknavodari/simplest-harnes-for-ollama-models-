@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.10"
+__version__ = "1.8.11"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -3944,13 +3944,32 @@ def chat(model, messages, use_tools=True, stream_to_stdout=True,
             return _chat_once(model, short, use_tools, stream_to_stdout,
                               on_start, on_token, core)
         if "Cannot reach Ollama" in str(e):
-            print("\n[Ollama not reachable - trying to start it...]",
-                  file=sys.stderr, flush=True)
-            if ensure_ollama():
-                return _chat_once(model, messages, use_tools,
-                                  stream_to_stdout, on_start, on_token,
-                                  tools)
-            raise
+            # Persistent recovery (Ionel, 2027-01-01): if the server
+            # falls, keep trying to bring it back and RESUME the same
+            # turn - never just error out on the first failure.
+            retries = int(os.environ.get("AGENT_OLLAMA_RETRIES", "6"))
+            last = e
+            for attempt in range(1, retries + 1):
+                print(f"\n[Ollama down - recovery {attempt}/{retries}: "
+                      "starting it and resuming...]",
+                      file=sys.stderr, flush=True)
+                if ensure_ollama(wait_s=60):
+                    try:
+                        warm_up_model(model)
+                        return _chat_once(model, messages, use_tools,
+                                          stream_to_stdout, on_start,
+                                          on_token, tools)
+                    except Exception as e2:
+                        last = e2
+                        if "Cannot reach Ollama" not in str(e2):
+                            raise
+                if _INTERRUPT.is_set():
+                    raise
+                time.sleep(min(30, 5 * attempt))
+            raise Exception(
+                f"Ollama stayed down after {retries} recovery attempts "
+                f"over several minutes. Start Ollama manually, then "
+                f"say 'continue' - the conversation is saved. ({last})")
         if not isinstance(e, (ConnectionResetError, ConnectionAbortedError,
                               BrokenPipeError)):
             raise

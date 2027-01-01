@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.11 — 2027-01-01
+
+- Persistent Ollama recovery: if the server falls mid-turn, OHP retries up to 6 times over several minutes (start server, warm model, resume same turn) before giving up. AGENT_OLLAMA_RETRIES overrides.
+
 ## 1.8.10 — 2027-01-01
 
 - Text tool-call recovery: a printed "**Tool call: name** ```json" block becomes a real tool call. ensure_ollama waits 60s.
