@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.19 — 2027-01-01
+
+- Execute plan button removed. In plan mode, when the model asks execute-or-change and the user agrees, GUI switches to AUTO and execution starts in the same turn.
+
 ## 1.8.18 — 2027-01-01
 
 - AUTO mode = maximum freedom: destructive commands run without confirmation. Ask/plan modes unchanged.

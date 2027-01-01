@@ -45,7 +45,7 @@ import re
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 
-__version__ = "1.8.18"
+__version__ = "1.8.19"
 
 # 127.0.0.1, not localhost: on Windows localhost can resolve to IPv6
 # ::1 first while Ollama listens on IPv4, adding delays/timeouts.
@@ -633,8 +633,10 @@ def system_with_memory(system_prompt):
             "numbered plan (steps, files, order, how each step is "
             "verified) and ask with ask_user: execute this plan, or "
             "change something? Only call the plan final when the user "
-            "confirms it. If the user says execute, remind them to "
-            "switch mode to ask/auto (or press Execute plan in the GUI).")
+            "confirms it. If the user agrees to execute, the GUI "
+            "switches to AUTO automatically - start executing the "
+            "plan immediately, step by step, in the same turn. Do "
+            "not ask them to switch modes or press anything.")
     summary = load_summary()
     if summary:
         out += "\n\nSummary of earlier conversation:\n" + summary

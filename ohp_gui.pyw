@@ -222,7 +222,19 @@ def main():
         events.put({"type": "ask", "question": question,
                     "options": options, "done": done, "box": box})
         done.wait(timeout=600)
-        return box.get("answer") or ""
+        answer = box.get("answer") or ""
+        # No Execute plan button (Ionel, 2027-01-01): when the model
+        # asks execute-or-change in plan mode and the user agrees,
+        # switch to AUTO immediately so execution starts in the
+        # same turn.
+        _q = (str(question) + " " + " ".join(options or [])).lower()
+        _a = str(answer).strip().lower()
+        if agent.PERMISSION_MODE == "plan" and "execut" in _q and (
+                _a.startswith(("execut", "yes", "da", "agree", "ok",
+                               "go", "start"))):
+            agent.set_permission_mode("auto")
+            events.put({"type": "mode_auto"})
+        return answer
 
     tools_count = init_core(confirm_handler, ask_handler)
 
@@ -308,8 +320,6 @@ def main():
             show_history()
             status(f"Folder: {os.getcwd()}")
 
-    ttk.Button(row2, text="▶ Execute plan",
-               command=lambda: execute_plan()).pack(side="right", padx=(6, 0))
     ttk.Button(row2, text="Folder…", command=pick_folder).pack(side="right")
     ttk.Button(row2, text="Clear chat",
                command=lambda: clear_chat()).pack(side="right", padx=6)
@@ -366,24 +376,6 @@ def main():
         if not model_var.get():
             append("\nNo Ollama models found - start Ollama, then "
                    "restart OHP GUI.\n", "err")
-
-    def execute_plan():
-        """One click from plan mode to doing: switch to AUTO (no
-        per-edit questions) and tell the agent to execute the plan
-        from the conversation. Already in ask/auto: just send it."""
-        if state["busy"]:
-            messagebox.showinfo("OHP", "Agent is busy - stop it first.")
-            return
-        if mode_var.get() == "plan":
-            mode_var.set("auto")
-            agent.set_permission_mode("auto")
-            refresh_auto()
-            status("Mode: AUTO - executing the plan without asking.")
-        input_text.delete("1.0", "end")
-        input_text.insert("1.0",
-            "Execute the plan above now, step by step. "
-            "Do not re-plan; start with step 1.")
-        send()
 
     def clear_chat():
         if state["busy"]:
